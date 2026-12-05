@@ -1,7 +1,7 @@
 upstream_repo   = https://github.com/odoo/odoo
 upstream_branch = 18.0
-upstream_sha    = ce66dca9d4fe8fdc853e831ba2ec15836403bcca
-upstream_date   = 2026-11-28T21:10:48Z
-synced_at       = 2026-11-28T23:25:17Z
-synced_by       = Sync Odoo core → mirror (lọc VN) #29
+upstream_sha    = 33254ef596a7a05235c1bc287f840663c2220120
+upstream_date   = 2026-12-05T20:52:32Z
+synced_at       = 2026-12-05T23:52:27Z
+synced_by       = Sync Odoo core → mirror (lọc VN) #30
 filter          = ci/sync_filter.json
