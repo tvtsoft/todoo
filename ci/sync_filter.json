@@ -11,7 +11,7 @@
 
   "keep_l10n": {
     "_doc": "Module bat dau bang l10n_ duoc giu. Odoo 19: CoA chung nam TRONG module account (template_generic_coa.py), khong con module l10n_generic_coa.",
-    "modules": ["l10n_vn", "l10n_vn_edi_viettel", "l10n_vn_edi_viettel_sale"]
+    "modules": ["l10n_vn", "l10n_vn_edi_viettel", "l10n_vn_edi_viettel_pos","l10n_vn_edi_viettel_pos"]
   },
 
   "prune_orphans": {
