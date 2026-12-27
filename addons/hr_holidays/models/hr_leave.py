@@ -71,6 +71,11 @@ class HrLeave(models.Model):
     def default_get(self, fields):
         defaults = super().default_get(fields)
         defaults = self._default_get_request_dates(defaults)
+        work_entry_type = self.env['hr.work.entry.type'].browse(defaults.get('work_entry_type_id'))
+        if work_entry_type:
+            employee = self.env['hr.employee'].browse(defaults.get('employee_id'))
+            if not work_entry_type._is_allowed_in_country(employee.company_id.country_id or self.env.company.country_id):
+                defaults['work_entry_type_id'] = False
         if self.env.context.get('work_entry_type_display_name', True) and 'work_entry_type_id' in fields and not defaults.get('work_entry_type_id'):
             employee = defaults.get('employee_id')
             country = self.env['hr.employee'].browse(employee).company_id.country_id or self.env.company.country_id
@@ -496,7 +501,7 @@ class HrLeave(models.Model):
         """
         return Domain('source_leave_id', '!=', False) | Domain('time_rule_id', '!=', False)
 
-    @api.depends('employee_id', 'state', 'request_date_from', 'request_date_to',
+    @api.depends('employee_id', 'state', 'work_entry_type_id', 'request_date_from', 'request_date_to',
             'request_hour_from', 'request_hour_to', 'request_date_from_period', 'request_date_to_period')
     def _compute_dashboard_warning_message(self):
         not_generated = ~self._get_generated_leave_domain()
@@ -833,27 +838,22 @@ class HrLeave(models.Model):
             ]
         return domain
 
-    # so that when we consider allocated work entry types for employees that don't have allocations, it doesn't revert back to a generic one
     @api.onchange('employee_id', 'request_date_from', 'request_date_to')
     def _onchange_work_entry_type_id(self):
+        """Replace the time type when it is no longer valid for the employee and period.
+
+        The candidates are the allowed time types, as in the domain of the form view. Types
+        requiring an allocation are preferred over the others, so that an employee having
+        allocations does not fall back on a generic type.
+        """
         for holiday in self:
-            if not holiday.work_entry_type_id.requires_allocation:
+            if not holiday.employee_id or not holiday.request_date_from or not holiday.request_date_to:
                 continue
-            if not holiday.work_entry_type_id.get_work_entry_types_with_valid_allocations(holiday.request_date_from, holiday.request_date_to, holiday.employee_id.id):
-                local_work_entry_types = self.env['hr.work.entry.type'].with_context(
-                    default_date_from=holiday.request_date_from,
-                    default_date_to=holiday.request_date_to,
-                ).search([('country_id', 'in', [holiday.employee_id.country_id.id or holiday.employee_id.company_id.country_id.id] + [False])])
-                all_valid_work_entry_types = local_work_entry_types.with_context(
-                    default_date_from=holiday.request_date_from,
-                    default_date_to=holiday.request_date_to,
-                ).filtered_domain([('has_valid_allocation', '=', True)])
-                no_allocation_required = local_work_entry_types.filtered_domain([('requires_allocation', '=', False)])
-                valid_types = all_valid_work_entry_types.get_work_entry_types_with_valid_allocations(holiday.request_date_from, holiday.request_date_to, holiday.employee_id.id)
-                if not valid_types or not holiday.employee_id:
-                    holiday.work_entry_type_id = no_allocation_required[:1] or False
-                else:
-                    holiday.work_entry_type_id = valid_types[0]
+            valid_types = holiday.allowed_work_entry_type_ids._origin.get_work_entry_types_with_valid_allocations(
+                holiday.request_date_from, holiday.request_date_to, holiday.employee_id.id)
+            if holiday.work_entry_type_id._origin in valid_types:
+                continue
+            holiday.work_entry_type_id = valid_types.filtered('requires_allocation')[:1] or valid_types[:1]
 
     @api.depends('employee_id')
     def _compute_department_id(self):
@@ -875,6 +875,7 @@ class HrLeave(models.Model):
                 domain = [
                     ('start_date', '<=', leave.request_date_to),
                     ('end_date', '>=', leave.request_date_from),
+                    ('company_id', '=', (leave.employee_company_id or self.env.company).id),
                     '|',
                         ('resource_calendar_id', '=', False),
                         ('resource_calendar_id', '=', leave.resource_calendar_id.id),
@@ -905,6 +906,13 @@ class HrLeave(models.Model):
             else:
                 leave.work_entry_type_increases_duration = ''
 
+    def _get_hourly_days(self, calendar, work_time_per_day_list):
+        return float_round(sum(
+            day_hours / day_work_hours
+            for day, day_hours in work_time_per_day_list
+            if (day_work_hours := sum(calendar.attendance_ids._filter_by_date(day, lambda a: a._is_work_period()).mapped('duration_hours')))
+        ), precision_rounding=0.001)
+
     def _get_durations(self, check_work_entry_type=True, resource_calendar=None, additional_domain=None):
         """Compute the duration of the requests without assigning the fields.
 
@@ -912,7 +920,8 @@ class HrLeave(models.Model):
         triggering the computes depending on ``number_of_days``/``number_of_hours``. The hours
         are the working hours of the schedule within ``[date_from, date_to]``, minus the absence
         leaves: public holidays (unless the type has ``include_public_holidays_in_duration``) and
-        the other validated absences of the employee, but not the leave itself. Then:
+        the other validated absences of the employee, but not the leave itself nor its time rule
+        source. Then:
 
         - types counted in calendar days (``count_days_as = 'calendar'``) count every day;
         - a flexible schedule counts the real length of a single-day request;
@@ -938,25 +947,33 @@ class HrLeave(models.Model):
                 leave.date_from,
                 leave.date_to,
                 leave.work_entry_type_id.include_public_holidays_in_duration,
-                resource_calendar or leave.resource_calendar_id
+                resource_calendar or leave.resource_calendar_id,
+                leave.work_entry_type_id.allow_request_on_top,
             ] += leave.employee_id
         # We force the company in the domain as we are more than likely in a compute_sudo
         domain = [('count_as', '=', 'absence'),
                   ('company_id', 'in', self.env.companies.ids + self.env.context.get('allowed_company_ids', [])),
                   # When searching for resource leave intervals, we exclude the one that
-                  # is related to the leave we're currently trying to compute for.
-                  '|', ('holiday_id', '=', False), ('holiday_id', 'not in', employee_leaves.ids)]
+                  # is related to the leave we're currently trying to compute for, and the one
+                  # of its time rule source, which can still span the output while it is created.
+                  '|', ('holiday_id', '=', False),
+                  ('holiday_id', 'not in', (employee_leaves | employee_leaves.source_leave_id).ids)]
         if additional_domain:
             domain = Domain.AND([domain, additional_domain])
+        # Requests allowed on top keep their duration over employee absences.
+        # Public holidays still follow include_public_holidays_in_duration.
         # Precompute values in batch for performance purposes
         work_time_per_day_mapped = {
-            (date_from, date_to, include_public_holidays_in_duration, calendar): employees.with_context(
-                    compute_leaves=not include_public_holidays_in_duration)._list_work_time_per_day(date_from, date_to, domain=domain, calendar=calendar)
-            for (date_from, date_to, include_public_holidays_in_duration, calendar), employees in employees_by_dates_calendar.items()
+            (date_from, date_to, include_public_holidays_in_duration, calendar, allow_request_on_top): employees.with_context(
+                    compute_leaves=not include_public_holidays_in_duration)._list_work_time_per_day(
+                        date_from, date_to, domain=Domain.AND([domain, [('holiday_id', '=', False)]]) if allow_request_on_top else domain, calendar=calendar)
+            for (date_from, date_to, include_public_holidays_in_duration, calendar, allow_request_on_top), employees in employees_by_dates_calendar.items()
         }
         work_days_data_mapped = {
-            (date_from, date_to, include_public_holidays_in_duration, calendar): employees._get_work_days_data_batch(date_from, date_to, compute_leaves=not include_public_holidays_in_duration, domain=domain, calendar=calendar)
-            for (date_from, date_to, include_public_holidays_in_duration, calendar), employees in employees_by_dates_calendar.items()
+            (date_from, date_to, include_public_holidays_in_duration, calendar, allow_request_on_top): employees._get_work_days_data_batch(
+                date_from, date_to, compute_leaves=not include_public_holidays_in_duration,
+                domain=Domain.AND([domain, [('holiday_id', '=', False)]]) if allow_request_on_top else domain, calendar=calendar)
+            for (date_from, date_to, include_public_holidays_in_duration, calendar, allow_request_on_top), employees in employees_by_dates_calendar.items()
         }
 
         min_start = max_end = False
@@ -1010,13 +1027,15 @@ class HrLeave(models.Model):
                     hours = days * (day_end - day_start)
                 else:
                     # Partial Day Leave
-                    work_days_data = work_days_data_mapped[leave.date_from, leave.date_to, include_public, calendar][leave.employee_id.id]
+                    work_days_data = work_days_data_mapped[leave.date_from, leave.date_to, include_public, calendar, leave.work_entry_type_id.allow_request_on_top][leave.employee_id.id]
                     hours, days = work_days_data['hours'], work_days_data['days']
 
                     # sudo as is_flexible is on version model and employee does not have access to it.
                     if not calendar._is_flexible():
                         # Identify workin days
-                        work_time_per_day_list = work_time_per_day_mapped[leave.date_from, leave.date_to, include_public, calendar][leave.employee_id.id]
+                        work_time_per_day_list = work_time_per_day_mapped[leave.date_from, leave.date_to, include_public, calendar, leave.work_entry_type_id.allow_request_on_top][leave.employee_id.id]
+                        if leave.work_entry_type_request_unit == 'hour':
+                            days = leave._get_hourly_days(calendar, work_time_per_day_list)
                         working_dates = {interval[0] for interval in work_time_per_day_list}
 
                         total_dates = {
@@ -1059,7 +1078,7 @@ class HrLeave(models.Model):
 
             # For flexible employees, if it's a single day leave, we force it to the real duration since the virtual intervals might not match reality on that day, especially for custom hours
             # sudo as is_flexible is on version model and employee does not have access to it.
-            elif calendar._is_flexible() and leave.request_date_to == leave.request_date_from:
+            elif calendar._is_fully_flexible() or (calendar._is_flexible() and leave.request_date_to == leave.request_date_from):
                 # Only subtract public holidays if the leave type does NOT include public holidays in duration.
                 # When include_public_holidays_in_duration is True ("Public Holiday Included" enabled),
                 # the leave should count the full day even if it falls on a public holiday.
@@ -1068,13 +1087,42 @@ class HrLeave(models.Model):
                     h.company_id == leave.company_id
                 ) if not leave.work_entry_type_id.include_public_holidays_in_duration else self.env['resource.calendar.leaves']
                 hours = leave._subtract_public_holidays(filtered_public_holidays)
-                if leave.work_entry_type_request_unit != 'hour' and not public_holidays:
-                    days = 1 if leave.work_entry_type_request_unit != 'half_day' or leave.request_date_from_period != leave.request_date_to_period else 0.5
-                else:
+                # without hours per day the window covers the whole day, count at most the average hours of a day instead
+                average_day_hours = 0
+                if calendar._is_flexible() and not calendar._is_fully_flexible() and not calendar.hours_per_day:
+                    average_day_hours = calendar.hours_per_week / 7
+                if leave.work_entry_type_request_unit != 'hour':
+                    # days of the request that are not public holidays, in the timezone of the employee
+                    tz = ZoneInfo(leave.employee_id.sudo()._get_tz())
+                    off_dates = {
+                        leave.request_date_from + timedelta(days=day)
+                        for day in range((leave.request_date_to - leave.request_date_from).days + 1)
+                    }
+                    for ph in filtered_public_holidays:
+                        ph_start = ph.date_from.replace(tzinfo=UTC).astimezone(tz).date()
+                        ph_end = ph.date_to.replace(tzinfo=UTC).astimezone(tz).date()
+                        off_dates.difference_update(
+                            ph_start + timedelta(days=day) for day in range((ph_end - ph_start).days + 1)
+                        )
+                    days = len(off_dates)
+                    # a half day bound is only off half a day, unless it is a public holiday (not counted at all)
+                    if leave.work_entry_type_request_unit == 'half_day':
+                        if leave.request_date_from_period == 'pm' and leave.request_date_from in off_dates:
+                            days -= 0.5
+                        if leave.request_date_to_period == 'am' and leave.request_date_to in off_dates:
+                            days -= 0.5
+                    days = max(0, days)
+                    if average_day_hours:
+                        hours = days * average_day_hours
+                elif calendar._is_fully_flexible() or not calendar.hours_per_day:
                     days = hours / 24
+                    if average_day_hours:
+                        hours = min(hours, average_day_hours)
+                else:
+                    days = hours / calendar.hours_per_day
             elif leave.work_entry_type_request_unit == 'day' and check_work_entry_type:
                 # list of tuples (day, hours)
-                work_time_per_day_list = work_time_per_day_mapped[leave.date_from, leave.date_to, leave.work_entry_type_id.include_public_holidays_in_duration, calendar][leave.employee_id.id]
+                work_time_per_day_list = work_time_per_day_mapped[leave.date_from, leave.date_to, leave.work_entry_type_id.include_public_holidays_in_duration, calendar, leave.work_entry_type_id.allow_request_on_top][leave.employee_id.id]
                 days = len(work_time_per_day_list)
                 hours = sum(t[1] for t in work_time_per_day_list)
                 if (hours, days) == (0, 0) and leave.work_entry_type_id.count_as == "working_time":
@@ -1083,11 +1131,14 @@ class HrLeave(models.Model):
                     hours_per_day = calendar.hours_per_day if calendar else leave.employee_id.sudo().resource_calendar_id.hours_per_day
                     hours = days * (hours_per_day or HOURS_PER_DAY)
             else:
-                work_days_data = work_days_data_mapped[leave.date_from, leave.date_to, leave.work_entry_type_id.include_public_holidays_in_duration, calendar][leave.employee_id.id]
+                work_days_data = work_days_data_mapped[leave.date_from, leave.date_to, leave.work_entry_type_id.include_public_holidays_in_duration, calendar, leave.work_entry_type_id.allow_request_on_top][leave.employee_id.id]
                 hours, days = work_days_data['hours'], work_days_data['days']
                 if (hours, days) == (0, 0) and leave.work_entry_type_id.count_as == "working_time":
                     # an end on the last microsecond of a day is that day's end
                     hours = ceil((leave.date_to - leave.date_from).total_seconds()) / 3600
+                if leave.work_entry_type_request_unit == 'hour' and calendar and not calendar._is_flexible():
+                    work_time_per_day_list = work_time_per_day_mapped[leave.date_from, leave.date_to, leave.work_entry_type_id.include_public_holidays_in_duration, calendar, leave.work_entry_type_id.allow_request_on_top][leave.employee_id.id]
+                    days = leave._get_hourly_days(calendar, work_time_per_day_list)
             # The calendar days branch already returns a final duration, it must not be rounded again.
             if not is_calendar_days:
                 if leave.work_entry_type_request_unit == 'day' and check_work_entry_type:
@@ -1143,7 +1194,7 @@ class HrLeave(models.Model):
                 tz = leave.employee_id._get_tz(leave.date_from) or tz
             leave.tz = tz
 
-    @api.depends('number_of_hours', 'number_of_days')
+    @api.depends('number_of_hours', 'number_of_days', 'work_entry_type_id')
     def _compute_duration_display(self):
         for leave in self:
             duration = float_round(leave.number_of_days, precision_digits=2)
@@ -1264,7 +1315,7 @@ class HrLeave(models.Model):
             return
         if self._origin and self.request_date_hour_to != self._origin.request_date_hour_to:
             return  # the end moved, the duration only followed it
-        self._inverse_number_of_hours()
+        self.with_context(leave_place_hours=self.request_duration == 'full')._inverse_number_of_hours()
 
     def _plans_hours_on_the_clock(self, worked_hours):
         """Tell whether the duration in hours of the request is clock time.
@@ -1285,8 +1336,8 @@ class HrLeave(models.Model):
         """Move the end of the requests to give them the ``number_of_hours`` set.
 
         Only for requests to approve: the end is planned on the version's schedule from
-        ``date_from`` (or on the clock, see :meth:`_plans_hours_on_the_clock`) and written on
-        ``request_date_to``/``request_hour_to``.
+        ``date_from`` (or on the clock, see :meth:`_plans_hours_on_the_clock`, and for a single
+        day on a flexible schedule) and written on ``request_date_to``/``request_hour_to``.
 
         :raise ValidationError: if the hours do not fit in the working time of the request days
         """
@@ -1304,12 +1355,18 @@ class HrLeave(models.Model):
             days_start = leave._to_utc(leave.request_date_from, 0, leave.employee_id).replace(tzinfo=UTC)
             days_end = leave._to_utc(leave.request_date_to + timedelta(days=1), 0, leave.employee_id).replace(tzinfo=UTC)
             worked_hours = calendar.get_work_hours_count(days_start, days_end, compute_leaves=compute_leaves)
-            if leave._plans_hours_on_the_clock(worked_hours):
-                request_date_hour_to = leave.date_from + relativedelta(hours=leave.number_of_hours)
+            flexible_day = calendar._is_flexible() and leave.request_date_from == leave.request_date_to
+            hours_given = (leave.request_hour_from or leave.request_hour_to) \
+                and not self.env.context.get('leave_place_hours')
+            date_from = leave.date_from
+            if leave.work_entry_type_request_unit == 'hour' and not hours_given:
+                date_from = leave._get_start_fitting(leave.number_of_hours)
+            if flexible_day or leave._plans_hours_on_the_clock(worked_hours):
+                request_date_hour_to = date_from + relativedelta(hours=leave.number_of_hours)
             else:
                 request_date_hour_to = calendar.plan_hours(
                     leave.number_of_hours,
-                    leave.date_from,
+                    date_from,
                     compute_leaves=compute_leaves,
                     resource=leave.employee_id.resource_id
                 )
@@ -1332,12 +1389,23 @@ class HrLeave(models.Model):
                     changes['request_date_to'] = new_request_date_to
                 if float_compare(leave.request_hour_to, new_request_hour_to, precision_digits=2) != 0:
                     changes['request_hour_to'] = new_request_hour_to
+                if changes and leave.work_entry_type_request_unit == 'hour' and not hours_given:
+                    # the end alone would move the start to midnight
+                    changes['request_hour_from'] = time_to_float(
+                        date_from.replace(tzinfo=UTC).astimezone(leave_tz).time())
                 if changes:
                     # create() protects these fields while its inverses run, so an
                     # assignment would reach the cache only and leave date_to stale
                     leave.write(changes)
 
                 self.env.remove_to_compute(self._fields['work_entry_type_id'], leave)   # to stop onchange methods from resetting the wet chosen earlier
+
+        # number_of_days shares its compute with number_of_hours, so it is protected here
+        durations = candidates._get_durations()
+        for leave in candidates:
+            days, _hours = durations.get(leave.id, (0, 0))
+            if float_compare(leave.number_of_days, days, precision_digits=2) != 0:
+                leave.number_of_days = days
 
     @api.depends_context('uid')
     @api.depends('state', 'employee_id', 'department_id')
@@ -1513,15 +1581,13 @@ class HrLeave(models.Model):
                     date_to=format_date(self.env, holiday.date_to),
                 )
                 if self.env.context.get('import_file'):
-                    message += _("To import it as a new time off request instead, leave the External ID column empty.")
+                    message += "\n" + _("To import it as a new time off request instead, leave the External ID column empty.")
                 raise ValidationError(message)
 
     @api.constrains('employee_id')
     def _check_executive_employee_type(self):
-        executive_type = self.env.ref('hr.contract_type_company_executive', raise_if_not_found=False)
-        for holiday in self:
-            if executive_type and holiday.employee_id.employee_type_id == executive_type:
-                raise ValidationError(_("You cannot create a time off request for an employee of type company executive."))
+        # no-op: executives can take time off. Removed in master, kept in stable for compatibility.
+        pass
 
     def _check_validity(self):
         """Check that the requests are covered by allocations and avoid mandatory days.
@@ -1540,14 +1606,13 @@ class HrLeave(models.Model):
         :rtype: tuple
         :raise ValidationError: when a request is not covered
         """
-        sorted_leaves = defaultdict(lambda: self.env['hr.leave'])
         employees_without_allocation = self.env['hr.employee']
-        zero_duration_employees = self.env['hr.employee']
-        for leave in self:
-            if float_is_zero(leave.number_of_hours, precision_digits=3) and self.env.context.get('multi_leave_request', False) \
-                    and leave.work_entry_type_id.count_as == 'absence':
-                zero_duration_employees |= leave.employee_id
-            sorted_leaves[leave.work_entry_type_id, leave.date_from.date()] |= leave
+        zero_duration_employees = self.filtered(
+            lambda leave: float_is_zero(leave.number_of_hours, precision_digits=3)
+            and self.env.context.get('multi_leave_request', False)
+            and leave.work_entry_type_id.count_as == 'absence'
+        ).employee_id
+        sorted_leaves = self.grouped(lambda leave: (leave.work_entry_type_id, leave.date_from.date()))
         for (work_entry_type, date_from), leaves in sorted_leaves.items():
             if not work_entry_type.requires_allocation or self.env.context.get('skip_allocation_check'):
                 continue
@@ -1611,14 +1676,17 @@ class HrLeave(models.Model):
         'work_entry_type_id', 'number_of_hours',
         'work_entry_type_request_unit', 'number_of_days', 'department_id',
     )
-    @api.depends_context('short_name', 'hide_employee_name', 'groupby', 'scale')
+    @api.depends_context('uid', 'short_name', 'hide_employee_name', 'groupby', 'scale')
     def _compute_display_name(self):
+        is_officer = self.env.user.has_group('hr_holidays.group_hr_holidays_user')
         for leave in self:
+            # Same users as _compute_description, checked on the user because the name is also computed under sudo.
+            show_type = is_officer or self.env.user in (leave.user_id, leave.employee_id.leave_manager_id)
             leave.display_name = self._build_leave_display_name(
                 tz=leave.tz,
                 leave=leave,
                 employee_name=leave.employee_id.name or "",
-                work_entry_type_display=(
+                work_entry_type_display=show_type and (
                     leave.work_entry_type_id.display_code
                     or leave.work_entry_type_id.name
                 ),
@@ -1695,7 +1763,9 @@ class HrLeave(models.Model):
             employees_without_allocation, zero_duration_employees = real_holidays.with_context(multi_leave_request=self.env.context.get('multi_leave_request'))._check_validity()
             invalid_holidays = real_holidays.filtered(lambda l: l.employee_id in (employees_without_allocation | zero_duration_employees))
             holidays -= invalid_holidays
-            invalid_holidays.unlink()
+            # sudo: drop the time off just created, the creator (e.g. the time off manager of the
+            # employee) is not always allowed to delete them
+            invalid_holidays.sudo().unlink()
         self.env['hr.leave.allocation'].invalidate_model(['leaves_taken', 'max_leaves'])  # missing dependency on compute
 
         for holiday in holidays:
@@ -1751,10 +1821,11 @@ class HrLeave(models.Model):
         """Write on time off requests, keeping their resource leave in sync.
 
         Changing the state checks :meth:`_check_approval_update`. Leaving the ``'validate'``
-        state removes the resource leave and reverses the time rule allocation credits; changing
-        the dates or the type of a validated request amends its resource leave
-        (:meth:`_amend_resource_leave_dates`). Users who are not officers cannot modify started
-        or cancelled requests.
+        state removes the resource leave and reverses the time rule allocation credits. Changing
+        the dates or the employee of a validated request also reverses them, unless the context
+        has ``skip_time_rules``, as the time rules give them again. Changing the dates or the type
+        of a validated request amends its resource leave (:meth:`_amend_resource_leave_dates`).
+        Users who are not officers cannot modify started or cancelled requests.
         """
         values = vals
         is_officer = self.env.user.has_group('hr_holidays.group_hr_holidays_user') or self.env.is_superuser()
@@ -1772,17 +1843,24 @@ class HrLeave(models.Model):
             validated_leaves._remove_resource_leave()
             # Preserve allocation reversal logic from existing codebase
             self.env['hr.time.rule']._reverse_allocation_credits('hr.leave', validated_leaves.ids)
+        elif (
+            validated_leaves
+            and not self.env.context.get('skip_time_rules')
+            and {'date_from', 'date_to', 'employee_id'} & values.keys()
+        ):
+            # The time rules run again on the new dates or employee. Reverse the credits first,
+            # so that only the credits of the new values remain.
+            self.env['hr.time.rule']._reverse_allocation_credits('hr.leave', validated_leaves.ids)
 
         employee_id = values.get('employee_id', False)
-        if not self.env.context.get('leave_fast_create'):
-            if values.get('state'):
-                self._check_approval_update(values['state'])
-                if any(holiday.validation_type == 'both' for holiday in self):
-                    if values.get('employee_id'):
-                        employees = self.env['hr.employee'].browse(values.get('employee_id'))
-                    else:
-                        employees = self.mapped('employee_id')
-                    self._check_double_validation_rules(employees, values['state'])
+        if values.get('state'):
+            self._check_approval_update(values['state'])
+            if any(holiday.validation_type == 'both' for holiday in self):
+                if values.get('employee_id'):
+                    employees = self.env['hr.employee'].browse(values.get('employee_id'))
+                else:
+                    employees = self.mapped('employee_id')
+                self._check_double_validation_rules(employees, values['state'])
 
         skip_leave_version_check = False
         if {'date_from', 'date_to'} & values.keys():
@@ -2753,8 +2831,12 @@ class HrLeave(models.Model):
 
     def _track_log_get_default_subtype(self, track_init_values):
         if 'state' in track_init_values and self.state == 'validate':
-            leave_notif_subtype = self.work_entry_type_id.leave_notif_subtype_id
-            return leave_notif_subtype or self.env.ref('hr_holidays.mt_leave')
+            leave_notif_subtype = (
+                self.work_entry_type_id.leave_notif_subtype_id
+                or self.env.ref('hr_holidays.mt_leave', raise_if_not_found=False)
+            )
+            if leave_notif_subtype:
+                return leave_notif_subtype
         return super()._track_log_get_default_subtype(track_init_values)
 
     def message_subscribe(self, partner_ids=None, subtype_ids=None):
@@ -2858,12 +2940,80 @@ class HrLeave(models.Model):
             elif working_time_in_hours and self.employee_id and request_date_from == request_date_to and not day_period:
                 # a day of work is counted on the clock, so by default it lasts its planned hours from its start
                 calendar = self.employee_id.sudo()._get_version(request_date_from).resource_calendar_id
-                day_start = self._to_utc(request_date_from, 0, self.employee_id).replace(tzinfo=UTC)
-                day_end = self._to_utc(request_date_from + timedelta(days=1), 0, self.employee_id).replace(tzinfo=UTC)
+                # in the employee's timezone: a flexible schedule counts its days in the timezone given
+                tz = ZoneInfo(self.employee_id.tz) if self.employee_id.tz else self.env.tz
+                day_start = datetime.combine(request_date_from, time.min, tzinfo=tz)
+                day_end = datetime.combine(request_date_from + timedelta(days=1), time.min, tzinfo=tz)
                 planned_hours = calendar.get_work_hours_count(day_start, day_end, compute_leaves=False)
                 hour_to = min(hour_from + (planned_hours or calendar.hours_per_day or HOURS_PER_DAY), 24)
+            if not day_period:
+                hour_from, hour_to = self._place_default_hours(
+                    self.work_entry_type_id, self.employee_id, request_date_from, request_date_to, hour_from, hour_to)
 
         return (hour_from, hour_to)
+
+    def _get_busy_hours(self, work_entry_type, employee, request_date_from, request_date_to):
+        """Return the sorted local ``(hour_from, hour_to)`` of the other working time requests of
+        ``employee`` on the days, or nothing for the types allowed to overlap them."""
+        if not employee or work_entry_type.count_as != 'working_time' or work_entry_type.allow_request_on_top:
+            return []
+        others = self.search(
+            Domain('employee_id', '=', employee.id)
+            & Domain('id', 'not in', self._origin.ids)
+            & Domain('state', 'not in', ['refuse', 'cancel'])
+            & Domain('work_entry_type_id.count_as', '=', 'working_time')
+            & Domain('work_entry_type_id.allow_request_on_top', '=', False)
+            & Domain('date_from', '<', self._to_utc(request_date_to + timedelta(days=1), 0, employee))
+            & Domain('date_to', '>', self._to_utc(request_date_from, 0, employee)),
+        )
+        tz = ZoneInfo(employee.tz) if employee.tz else self.env.tz
+
+        def local_hours(other):
+            local_from = other.date_from.replace(tzinfo=UTC).astimezone(tz)
+            local_to = other.date_to.replace(tzinfo=UTC).astimezone(tz)
+            if local_from.date() != local_to.date():
+                return 0.0, 24.0
+            return time_to_float(local_from.time()), time_to_float(local_to.time())
+
+        return sorted(local_hours(other) for other in others)
+
+    def _place_default_hours(self, work_entry_type, employee, request_date_from, request_date_to, hour_from, hour_to):
+        """Move the default hours of a working time request to the first free hour of its days,
+        until the next request at the latest.
+
+        Over several days (split per day by the Gantt view), the hours must be free every day.
+        Without room left, the hours are kept.
+
+        :return: local ``(hour_from, hour_to)``
+        """
+        if request_date_from != request_date_to and work_entry_type.request_unit != 'hour':
+            return hour_from, hour_to
+        busy = self._get_busy_hours(work_entry_type, employee, request_date_from, request_date_to)
+        new_hour_from = hour_from
+        for busy_from, busy_to in busy:
+            if busy_from <= new_hour_from < busy_to:
+                new_hour_from = busy_to
+        new_hour_to = min([hour_to] + [busy_from for busy_from, _busy_to in busy if busy_from > new_hour_from])
+        if new_hour_from >= new_hour_to:
+            return hour_from, hour_to
+        return new_hour_from, new_hour_to
+
+    def _get_start_fitting(self, number_of_hours):
+        """Return the first start from ``date_from`` where ``number_of_hours`` fit between the other
+        working time requests of the days, or ``date_from`` without room left.
+
+        :rtype: datetime
+        """
+        busy = self._get_busy_hours(self.work_entry_type_id, self.employee_id, self.request_date_from, self.request_date_to)
+        tz = ZoneInfo(self.employee_id.tz) if self.employee_id.tz else self.env.tz
+        local_from = self.date_from.replace(tzinfo=UTC).astimezone(tz)
+        start = time_to_float(local_from.time())
+        for busy_from, busy_to in busy:
+            if busy_from < start + number_of_hours and busy_to > start:
+                start = busy_to
+        if start + number_of_hours > 24.0:
+            return self.date_from
+        return self._to_utc(local_from.date(), start, self.employee_id)
 
     ####################################################
     # Cron methods
@@ -2983,7 +3133,7 @@ class HrLeave(models.Model):
         # leave_split: List of tuple (work_entry_type_id, number_of_days) of the time off to create
         # use_worked_days: Take into account the working days instead of the calendar days
         #                  If True, we will deduct the time off date to value according to the
-        #                  employee working schedule and public time off according to time off type
+        #                  employee working schedule and public time off according to time type
         #                  configuration
         self.ensure_one()
         if len(leave_split) == 1:

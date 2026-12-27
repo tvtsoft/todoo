@@ -34,7 +34,9 @@ export class Attachment extends FileModelMixin(Record) {
                     this.setThumbnail();
                 }
             },
-            { immediate: true }
+            // Only when has_thumbnail is written: attachments inserted without it,
+            // such as uploads in progress, have no thumbnail state to act on.
+            { immediate: true, initialRun: false }
         );
     }
 
@@ -77,16 +79,22 @@ export class Attachment extends FileModelMixin(Record) {
             const video = document.createElement("video");
             video.preload = "metadata";
             video.src = this.defaultSource;
+            video.addEventListener("error", () => resolve(), { once: true });
             video.addEventListener(
                 "loadedmetadata",
                 () => {
+                    if (video.videoWidth === 0 || video.videoHeight === 0) {
+                        // No video track or browser can't decode the video: avoid drawing empty canvas
+                        resolve(null);
+                        return;
+                    }
                     const thumbnailCanvas = document.createElement("canvas");
                     const ratio = Math.min(320 / video.videoWidth, 196 / video.videoHeight);
                     const width = video.videoWidth * ratio;
                     const height = video.videoHeight * ratio;
                     thumbnailCanvas.width = width;
                     thumbnailCanvas.height = height;
-                    video.currentTime = video.duration / 2;
+                    video.currentTime = (Number.isFinite(video.duration) ? video.duration : 0) / 2;
                     video.addEventListener(
                         "seeked",
                         () => {
@@ -123,6 +131,9 @@ export class Attachment extends FileModelMixin(Record) {
     get isDeletable() {
         if (this.message && this.store.self_user?.share !== false) {
             return this.message.editable;
+        }
+        if (this.thread?.hasWriteAccess === false) {
+            return Boolean(this.ownership_token);
         }
         return true;
     }
@@ -172,11 +183,12 @@ export class Attachment extends FileModelMixin(Record) {
         if (this.isVideo) {
             thumbnail = await this.generateVideoThumbnail();
         }
-        if (thumbnail) {
+        // null: no video track or the browser couldn't decode the video, let the server set the fallback thumbnail
+        if (thumbnail !== undefined) {
             rpc(
                 `/mail/attachment/update_thumbnail`,
                 assignDefined(
-                    { attachment_id: this.id, thumbnail },
+                    { attachment_id: this.id, thumbnail: thumbnail ?? "" },
                     { access_token: this.ownership_token }
                 )
             );

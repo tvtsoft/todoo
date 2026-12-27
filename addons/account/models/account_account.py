@@ -77,6 +77,7 @@ class AccountAccount(models.Model):
             ("liability_non_current", "Non-current Liabilities"),
             ("equity", "Equity"),
             ("equity_unaffected", "Current Year Earnings"),
+            ("equity_retained", "Retained Earnings"),
             ("income", "Income"),
             ("income_other", "Other Income"),
             ("expense", "Expenses"),
@@ -144,7 +145,7 @@ class AccountAccount(models.Model):
     opening_credit = fields.Monetary(string="Opening Credit", compute='_compute_opening_debit_credit', inverse='_set_opening_credit', currency_field='company_currency_id')
     opening_balance = fields.Monetary(string="Opening Balance", compute='_compute_opening_debit_credit', inverse='_set_opening_balance', currency_field='company_currency_id')
 
-    current_balance = fields.Float(compute='_compute_current_balance')
+    current_balance = fields.Monetary(compute='_compute_current_balance', currency_field='company_currency_id')
     related_taxes_amount = fields.Integer(compute='_compute_related_taxes_amount', compute_sql='_compute_sql_related_taxes_amount', compute_sudo=True)
 
     non_trade = fields.Boolean(default=False,
@@ -584,13 +585,18 @@ class AccountAccount(models.Model):
 
         raise UserError(_('Cannot generate an unused account code.'))
 
-    @api.depends_context('company')
+    @api.depends_context('allowed_company_ids')
     def _compute_current_balance(self):
+        # Balance across all the selected companies, converted into the main company's currency
         balances = {
             account.id: balance
-            for account, balance in self.env['account.move.line']._read_group(
-                domain=[('account_id', 'in', self.ids), ('parent_state', '=', 'posted'), ('company_id', 'child_of', self.env.company.id)], groupby=['account_id'],
-                aggregates=['balance:sum'],
+            for account, balance in self.env['account.move.line'].with_context(
+                currency_translation='cta',
+                date_to=fields.Date.context_today(self),
+            )._read_group(
+                domain=[('account_id', 'in', self.ids), ('parent_state', '=', 'posted'), ('company_id', 'in', self.env.companies.ids)],
+                groupby=['account_id'],
+                aggregates=['consolidation_balance:sum'],
             )
         }
         for record in self:
@@ -808,6 +814,8 @@ class AccountAccount(models.Model):
         account_domain = Domain('active', '=', True)
         if allowed_account_types := self._get_name_search_account_types(move_type):
             account_domain &= Domain('account_type', 'in', allowed_account_types)
+        if base_account := self.env['res.company'].browse(company_id).account_cash_basis_base_account_id:
+            account_domain &= Domain('id', '!=', base_account.id)
 
         query = self.env['account.move.line'].with_company(company_id)._search([
             *self.env['account.move.line']._check_company_domain(company_id),
@@ -1307,7 +1315,7 @@ class AccountAccount(models.Model):
                 query = Query(self.env[model])
                 return query.select(
                     SQL('%s AS id', query.table.id),
-                    SQL('%s AS company_id', query.table[company_id_field]),
+                    SQL('%s AS company_id', query.table._sudo()[company_id_field]),
                 )
 
         # Step 1: Check access rights.
@@ -1340,7 +1348,9 @@ class AccountAccount(models.Model):
         (self | new_accounts).invalidate_recordset()
 
         # 3.1: Update fields on other models that reference account.account
-        many2x_fields = self.env['ir.model.fields'].search([
+        # The field lookups of steps 3.1 to 3.3 run as sudo: reading field definitions
+        # requires the Access Rights group, and the user's access was checked in step 1.
+        many2x_fields = self.env['ir.model.fields'].sudo().search([
             ('ttype', 'in', ('many2one', 'many2many')),
             ('relation', '=', 'account.account'),
             ('store', '=', True),
@@ -1403,7 +1413,7 @@ class AccountAccount(models.Model):
             ))
 
         # 3.2: Update Reference fields that reference account.account
-        reference_fields = self.env['ir.model.fields'].search([('ttype', '=', 'reference'), ('store', '=', True)])
+        reference_fields = self.env['ir.model.fields'].sudo().search([('ttype', '=', 'reference'), ('store', '=', True)])
         for field_to_update in reference_fields:
             model = field_to_update.model
             if not self.env[model]._auto:
@@ -1428,7 +1438,7 @@ class AccountAccount(models.Model):
             ))
 
         # 3.3: Update Many2OneReference fields that reference account.account
-        many2one_reference_fields = self.env['ir.model.fields'].search([
+        many2one_reference_fields = self.env['ir.model.fields'].sudo().search([
             ('ttype', '=', 'many2one_reference'),
             ('store', '=', True),
         ])

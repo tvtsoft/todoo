@@ -38,19 +38,18 @@ class AccountEdiCii(models.AbstractModel):
             vals['partner_shipping'] = vals['customer'].child_ids.filtered(lambda p: p.type == 'delivery')[:1] or vals['customer']
 
         vals['base_lines'], vals['tax_lines'] = invoice._get_rounded_base_and_tax_lines()
+        self._invoice_collapse_base_lines_composition(vals)
 
         self._turn_price_unit_positive(vals)
         self._cii_extract_cash_rounding_lines(vals)
         self._cii_extract_early_pay_discount_lines(vals)
 
         # [BR-IC-11] An intra-community supply needs a delivery date (BT-72) or an invoicing period (BG-14).
-        # The invoicing period is only exported when every line has a start and an end date: it then goes from the
-        # earliest start to the latest end, so that it contains every line period (PEPPOL-EN16931-R110/R111), and
-        # the delivery date is not needed. The due date is never used: it is a payment deadline, not a period end.
-        line_periods = [(base_line.get('deferred_start_date'), base_line.get('deferred_end_date')) for base_line in vals['base_lines']]
-        if line_periods and all(start_date and end_date for start_date, end_date in line_periods):
-            start_dates, end_dates = zip(*line_periods)
-            self._cii_add_values_billing_dates(vals, min(start_dates), max(end_dates))
+        # When every line has a period, the invoicing period is exported and the delivery date is not needed.
+        # The due date is never used: it is a payment deadline, not a period end.
+        start_date, end_date = self._get_invoice_period_dates(vals['base_lines'])
+        if start_date or end_date:
+            self._cii_add_values_billing_dates(vals, start_date, end_date)
             self._cii_add_values_delivery_date(vals, None)
         else:
             self._cii_add_values_billing_dates(vals, None, None)
@@ -495,7 +494,7 @@ class AccountEdiCii(models.AbstractModel):
         if (stnr := invoice.company_id._get_l10n_de_stnr()):
             seller_extra_tax_registrations.append({'scheme': 'FC', 'value': stnr})
         return self._cii_get_partner_trade_party_node(vals, {
-            'gln': False,
+            'gln': supplier.global_location_number or (supplier.routing_endpoint if supplier.routing_scheme == '0088' else None),
             'name': supplier.name,
             'partner_specified_legal_organization': legal_organization_val,
             'partner_specified_legal_organization_scheme': scheme_id,
@@ -522,10 +521,10 @@ class AccountEdiCii(models.AbstractModel):
         if (vat := partner_values.get('partner_tax_registration', '')) and not self._cii_is_vat_void(vat):
             tax_registrations.insert(0, {'scheme': 'VA', 'value': vat})
         return {
-            'ram:ID': {
+            'ram:GlobalID': [{
                 'schemeID': '0088',
                 '_text': partner_values['gln'],
-            } if partner_values['gln'] else None,
+            }] if partner_values['gln'] else [],
             'ram:Name': {'_text': partner_values['name']},
             'ram:SpecifiedLegalOrganization': {
                 'ram:ID': {
@@ -576,7 +575,6 @@ class AccountEdiCii(models.AbstractModel):
     def _cii_get_buyer_trade_party_node(self, vals):
         customer = vals['customer']
         commercial_partner = customer.commercial_partner_id
-        name = customer.display_name if customer.name else commercial_partner.display_name
         scheme_id = None
         legal_organization_val = False
         if siret := commercial_partner._get_additional_identifier('FR_SIRET'):
@@ -584,12 +582,12 @@ class AccountEdiCii(models.AbstractModel):
             legal_organization_val = siret[:9]
         buyer_vat = customer.vat if not self._cii_is_vat_void(customer.vat) else None
         return self._cii_get_partner_trade_party_node(vals, {
-            'gln': False,
-            'name': name,
+            'gln': commercial_partner.global_location_number or (commercial_partner.routing_endpoint if commercial_partner.routing_scheme == '0088' else None),
+            'name': commercial_partner.name,
             'partner_specified_legal_organization': legal_organization_val,
             'partner_specified_legal_organization_scheme': scheme_id,
             'contact_values': {
-                'name': name,
+                'name': customer.name or commercial_partner.name,
                 'phone': customer.phone,
                 'email': customer.email,
             },
@@ -600,8 +598,8 @@ class AccountEdiCii(models.AbstractModel):
                 'city': customer.city,
                 'country_code': customer.country_id.code,
             },
-            'routing_scheme': customer.routing_scheme,
-            'routing_endpoint': customer.routing_endpoint,
+            'routing_scheme': commercial_partner.routing_scheme,
+            'routing_endpoint': commercial_partner.routing_endpoint,
             'partner_tax_registration': buyer_vat,
         })
 
@@ -614,10 +612,9 @@ class AccountEdiCii(models.AbstractModel):
         }
 
     def _cii_get_ship_to_trade_party_node(self, vals):
-        invoice = vals['invoice']
         partner_shipping = vals['partner_shipping']
         return self._cii_get_partner_trade_party_node(vals, {
-            'gln': 'global_location_number' in invoice.partner_shipping_id._fields and invoice.partner_shipping_id.global_location_number,
+            'gln': partner_shipping.global_location_number or None,
             'name': partner_shipping.name,
             'partner_specified_legal_organization': False,
             'partner_specified_legal_organization_scheme': None,
@@ -1314,7 +1311,7 @@ class AccountEdiCii(models.AbstractModel):
             # quantity = 6.0
             # discount_amount = 300.0
             if not currency.is_zero(price_subtotal):
-                price_unit = round((price_subtotal + price_discount_amount) / price_quantity, 2)
+                price_unit = (price_subtotal + price_discount_amount) / price_quantity
                 line_price_discount_amount = price_discount_amount * quantity / price_quantity
 
                 line_total_discount_amount = (price_unit * quantity) - subtotal
@@ -1339,6 +1336,9 @@ class AccountEdiCii(models.AbstractModel):
         # Turn discount_amount to a percentage
         gross_subtotal = price_unit * quantity
         discount = (discount_amount * 100 / gross_subtotal) if gross_subtotal else 0.0
+
+        # TODO remove this when France enforce stricter rules
+        quantity, discount, price_unit = self._import_fix_line_price_unit_quantity_discount(quantity, discount, price_unit, line_total_amount, currency)
 
         to_write = collected_values['to_write']
         to_write['quantity'] = quantity
@@ -1541,6 +1541,8 @@ class AccountEdiCii(models.AbstractModel):
         self._import_invoice_post_processing(collected_values)
 
     def _cii_import_invoice(self, invoice, file_data, new=False):
+        if invoice.invoice_line_ids:
+            return invoice._reason_cannot_decode_has_invoice_lines()
 
         collected_values = self._import_cii_init_collected_values(invoice, file_data)
 

@@ -59,6 +59,87 @@ class TestStockValuation(TestStockValuationCommon):
         with self.assertRaises(UserError):
             self._close()
 
+    def test_avco_consumable_out_move_keeps_its_sign_through_a_replay(self):
+        """ A non-storable product has no product.value row - _change_standard_price
+        does not write one for consumables - so the valuation replay uses the out
+        move's value (which is negative) with an unsigned quantity. A consumable
+        has no incoming valuation history, so its seed always comes from an out
+        move.
+
+        We cannot test using product_avco as it is storable, and cannot change
+        it to non-storable as it will already have a product.value row written.
+        """
+        product = self.env['product.product'].create({
+            'name': 'Consumable Avco',
+            'is_storable': False,
+            'categ_id': self.category_avco.id,
+            'uom_id': self.uom.id,
+            'standard_price': 7.0,
+        })
+        self.assertFalse(self.env['product.value'].sudo().search([('product_id', '=', product.id)]))
+
+        out_move = self._make_out_move(product, 10)
+        self.assertEqual(out_move.value, -70.0)
+
+        # a receipt after the delivery leaves the in move's remaining quantity
+        # out of step with its valued quantity, which sends the valuation into
+        # its correction replay
+        self._make_in_move(product, 10, 7.0)
+        out_move.invalidate_recordset(['value'])
+
+        self.assertEqual(out_move.value, -70.0)
+
+    def test_manual_valuation_entry_without_product(self):
+        # sudo: the test user can't create accounts
+        manual_variation_account = self.env['account.account'].sudo().create({
+            'name': 'Manual Stock Variation',
+            'code': 'XMANVAR',
+            'account_type': 'expense',
+        })
+        manual_valuation_account = self.env['account.account'].sudo().create({
+            'name': 'Manual Stock Valuation',
+            'code': 'XMANVAL',
+            'account_type': 'asset_current',
+            'account_stock_variation_id': manual_variation_account.id,
+        })
+        manual_category = self.category_standard.copy({
+            'name': 'Manual Stock Valuation Category',
+            'property_stock_valuation_account_id': manual_valuation_account.id,
+        })
+        self.product_standard.copy({
+            'name': 'Unused Manual Stock Valuation Product',
+            'categ_id': manual_category.id,
+        })
+
+        move = self.env['account.move'].create({
+            'journal_id': self.company.account_stock_journal_id.id,
+            'date': Date.today(),
+            'line_ids': [
+                Command.create({
+                    'name': 'Manual stock valuation balance',
+                    'account_id': manual_valuation_account.id,
+                    'debit': 30,
+                }),
+                Command.create({
+                    'name': 'Manual stock valuation counterpart',
+                    'account_id': self.account_expense.id,
+                    'credit': 30,
+                }),
+            ],
+        })
+        move._post()
+
+        closing_move = self._close()
+        valuation_aml = closing_move.line_ids.filtered(lambda l: l.account_id == manual_valuation_account)
+        variation_aml = closing_move.line_ids.filtered(lambda l: l.account_id == manual_variation_account)
+        self.assertRecordValues(
+            valuation_aml + variation_aml,
+            [
+                {'account_id': manual_valuation_account.id, 'debit': 0, 'credit': 30},
+                {'account_id': manual_variation_account.id, 'debit': 30, 'credit': 0},
+            ],
+        )
+
     def test_fifo_perpetual_1(self):
         product = self.product_fifo
 
@@ -776,6 +857,37 @@ class TestStockValuation(TestStockValuationCommon):
         self.assertEqual(move2.value, -100.0)
         self.assertEqual(product.qty_available, 0)
         self.assertEqual(product.total_value, 0)
+
+    def test_validate_picking_across_second_no_replay(self):
+        """ Validating a picking does not replay the valuation when the clock
+        moves to the next second between its moves and its date_done.
+        """
+        product = self.product_fifo
+        self._make_in_move(product, 2, unit_cost=10)
+        delivery = self.env['stock.picking'].create({
+            'location_id': self.stock_location.id,
+            'location_dest_id': self.customer_location.id,
+            'picking_type_id': self.picking_type_out.id,
+            'move_ids': [Command.create({
+                'location_id': self.stock_location.id,
+                'location_dest_id': self.customer_location.id,
+                'product_id': product.id,
+                'product_uom_qty': 1.0,
+            })],
+        })
+        delivery.action_confirm()
+        delivery.move_ids.write({'quantity': 1, 'picked': True})
+
+        # Every now() falls one second after the previous one
+        Product = self.registry['product.product']
+        with freeze_time(Datetime.now(), auto_tick_seconds=1), \
+                patch.object(Product, '_correct_inventory_valuation', autospec=True,
+                             side_effect=Product._correct_inventory_valuation) as replay:
+            delivery.button_validate()
+
+        replay.assert_not_called()
+        self.assertEqual(delivery.date_done, delivery.move_ids.date)
+        self.assertEqual(delivery.move_ids.value, -10)
 
     def test_fifo_standard_price_upate_1(self):
         product = self.product_fifo
@@ -2919,9 +3031,14 @@ class TestStockValuation(TestStockValuationCommon):
 
     def test_scrap_valuation_from_done_picking(self):
         """A scrap from a done picking must still post its valuation entry (real_time)."""
-        product = self.product_standard_auto
+        product = self.product_avco_auto
+        with freeze_time(Datetime.now() - timedelta(seconds=5)):
+            # Freeze a few seconds before the rest of the test to avoid issues with the generated product.value
+            # having the same date as the move in, thus missing the recomputation of the standard_price.
+            product.standard_price = 0
+
         accounts_data = product.product_tmpl_id.get_product_accounts()
-        receipt = self._make_in_move(product, 10, create_picking=True).picking_id
+        receipt = self._make_in_move(product, 10, 10, create_picking=True).picking_id
 
         scrap_form = Form.from_action(self.env, receipt.action_scrap())
         scrap_form.product_id = product
@@ -2933,6 +3050,60 @@ class TestStockValuation(TestStockValuationCommon):
         self.assertRecordValues(scrap.account_move_id.line_ids, [
             {'account_id': accounts_data['stock_valuation'].id, 'debit': 0.0, 'credit': 20.0},
             {'account_id': self.account_stock_variation.id, 'debit': 20.0, 'credit': 0.0},
+        ])
+
+        # Update the receipt value & check that the journal items were updated accordingly
+        receipt.move_ids.value_manual = 150
+        receipt.move_ids._set_value()
+
+        self.assertEqual(scrap.value, -30)
+        self.assertRecordValues(scrap.account_move_id.line_ids, [
+            {'account_id': accounts_data['stock_valuation'].id, 'debit': 0.0, 'credit': 30.0},
+            {'account_id': self.account_stock_variation.id, 'debit': 30.0, 'credit': 0.0},
+        ])
+
+    def test_scrap_valuation_from_done_picking_in_lock_period(self):
+        product = self.product_avco_auto
+        now = Datetime.now()
+        with freeze_time(now - timedelta(seconds=5, days=5)):
+            # Freeze a few seconds before the rest of the test to avoid issues with the generated product.value
+            # having the same date as the move in, thus missing the recomputation of the standard_price.
+            product.standard_price = 0
+
+        accounts_data = product.product_tmpl_id.get_product_accounts()
+        with freeze_time(now - timedelta(days=5)) as frozen_date:
+            receipt = self._make_in_move(product, 10, 10, create_picking=True).picking_id
+
+            scrap_form = Form.from_action(self.env, receipt.action_scrap())
+            scrap_form.product_id = product
+            scrap_form.quantity = 2
+            scrap = scrap_form.save()
+            scrap.location_dest_id.valuation_account_id = self.account_stock_variation
+            scrap.action_scrap()
+
+            self.assertRecordValues(scrap.account_move_id.line_ids, [
+                {'account_id': accounts_data['stock_valuation'].id, 'debit': 0.0, 'credit': 20.0},
+                {'account_id': self.account_stock_variation.id, 'debit': 20.0, 'credit': 0.0},
+            ])
+
+            # Lock the journal entries so that the moves are within the lock period
+            self.company.sudo().fiscalyear_lock_date = frozen_date.time_to_freeze.date()
+
+            # Update the receipt value & check that the journal items were updated accordingly
+            receipt.move_ids.value_manual = 150
+            receipt.move_ids._set_value()
+
+        self.assertEqual(scrap.value, -30)
+        # As the journal items are within the lock date, they should remain unchanges
+        self.assertRecordValues(scrap.account_move_id.line_ids, [
+            {'account_id': accounts_data['stock_valuation'].id, 'debit': 0.0, 'credit': 20.0},
+            {'account_id': self.account_stock_variation.id, 'debit': 20.0, 'credit': 0.0},
+        ])
+        # However, a compensation entry must have been generated
+        correction = self.env['account.move'].search([('ref', 'like', 'Valuation correction following a cost change')])
+        self.assertRecordValues(correction.line_ids, [
+            {'account_id': accounts_data['stock_valuation'].id, 'debit': 0.0, 'credit': 10.0},
+            {'account_id': self.account_stock_variation.id, 'debit': 10.0, 'credit': 0.0},
         ])
 
     def test_positive_stock_adjustment_valuation(self):
@@ -3574,6 +3745,62 @@ class TestStockValuation(TestStockValuationCommon):
             {'account_id': self.product_avco_auto.categ_id.property_stock_valuation_account_id.id, 'debit': 10, 'credit': 0}
         ])
 
+    def test_update_accounting_entries_multi_company(self):
+        """Check that each company gets its own valuation correction in a mixed batch.
+
+        When the first company needs no correction, the second must still get one.
+        """
+        companies = self.company | self.other_company
+        product = self.product_standard_auto
+        product.with_company(self.other_company).categ_id.property_valuation = 'real_time'
+        moves = self.env['stock.move'].with_context(allowed_company_ids=companies.ids)
+
+        # Lock the original entries so changes have to be posted as separate corrections.
+        with freeze_time(Date.today() - timedelta(days=5)):
+            for company in companies:
+                inventory_location = moves.env['stock.location'].search([
+                    ('company_id', '=', company.id),
+                    ('usage', '=', 'inventory'),
+                ], limit=1)
+                inventory_location.valuation_account_id = company.account_stock_valuation_id.account_stock_variation_id
+                move = self._make_in_move(
+                    product,
+                    quantity=1,
+                    unit_cost=10,
+                    company=company,
+                    create_picking=True,
+                    location_id=inventory_location.id,
+                )
+                company.sudo().fiscalyear_lock_date = move.account_move_id.date
+                moves |= move
+
+        moves.value = 20
+        moves._update_accounting_entries()
+
+        journal_entries = moves.env['account.move']
+        correction_domain = [
+            ('line_ids.stock_move_id', 'in', moves.ids),
+            ('id', 'not in', moves.account_move_id.ids),
+        ]
+        corrections = journal_entries.search(correction_domain)
+        self.assertEqual(len(corrections), 2)
+        for move in moves:
+            correction = corrections.filtered(lambda entry: entry.company_id == move.company_id)
+            self.assertEqual(correction.state, 'posted')
+            self.assertEqual(correction.journal_id, move.company_id.account_stock_journal_id)
+            self.assertEqual(correction.line_ids.stock_move_id, move)
+            self.assertEqual(sorted(correction.line_ids.mapped('balance')), [-10, 10])
+            self.assertIn(move.reference, correction.ref)
+            self.assertNotIn((moves - move).reference, correction.ref)
+
+        _, other_company_move = moves
+        other_company_move.value = 30
+        moves._update_accounting_entries()
+        new_correction = journal_entries.search(correction_domain) - corrections
+        self.assertEqual(new_correction.company_id, self.other_company)
+        self.assertEqual(new_correction.line_ids.stock_move_id, other_company_move)
+        self.assertEqual(sorted(new_correction.line_ids.mapped('balance')), [-10, 10])
+
     def test_generate_entry_branch_correct_account(self):
         """ When generating entry on a branch and the main company is also selected, the account move is
         linked to the branch
@@ -3970,3 +4197,97 @@ class TestStockValuation(TestStockValuationCommon):
         out_move_with_comp._action_done()
 
         self.assertEqual(out_move_with_comp.value, - 100)
+
+    def test_standard_price_in_qty_history_report_after_recount(self):
+        """Ensure the quantity history report reflects the product's standard price
+        when inventory is recounted at a date preceding the product's creation."""
+        product_standard = self.env['product.template'].create({
+            **self.product_common_vals,
+            'name': 'Standard Product',
+            'categ_id': self.category_standard.id,
+        }).product_variant_id  # Creating via product template for creation of product.value None -> 0.0
+        to_date = Datetime.to_datetime('2026-07-01')
+        self.env['stock.quant'].with_context(inventory_mode=True).create({
+            'product_id': product_standard.id,
+            'inventory_quantity': 10,
+            'location_id': self.stock_location.id,
+        })._apply_inventory(to_date)
+        self.assertRecordValues(
+            product_standard.with_context(to_date=to_date),
+            [{
+                'standard_price': 10,
+                'qty_available': 10,
+                'total_value': 100,
+                'avg_cost': 10
+            }],
+        )
+
+    def test_avco_valuation_multicompany(self):
+        """
+        Test that changing values manually for an AVCO product in different companies results
+        in the correct total value when the product is viewed in a single or multi-company context.
+        """
+        product_avco = self.product_avco
+        now = Datetime.now()
+
+        c1 = self.env.company
+        c2 = self.env['res.company'].sudo().create({'name': 'Test Company'})
+        c1_stock_loc = self.warehouse.lot_stock_id
+        c2_stock_loc = self.env['stock.warehouse'].sudo().search([('company_id', '=', c2.id)], limit=1).lot_stock_id
+        product_company1 = product_avco.with_context(allowed_company_ids=[c1.id])
+        product_company2 = product_avco.with_context(allowed_company_ids=[c2.id])
+
+        # Change cost manually and create stock move for each company
+        with freeze_time(now + timedelta(minutes=1)):
+            product_company1.standard_price = 10
+        with freeze_time(now + timedelta(minutes=2)):
+            self._make_in_move(product_company1, 2.0, company=c1, location_id=self.supplier_location.id, location_dest_id=c1_stock_loc.id)
+        with freeze_time(now + timedelta(minutes=3)):
+            product_company2.standard_price = 50
+        with freeze_time(now + timedelta(minutes=4)):
+            self._make_in_move(product_company2, 1.0, company=c2, location_id=self.supplier_location.id, location_dest_id=c2_stock_loc.id)
+
+        self.assertRecordValues(product_company1, [{
+            'total_value': 20,
+            'qty_available': 2,
+            'avg_cost': 10,
+        }])
+        self.assertRecordValues(product_company2, [{
+            'total_value': 50,
+            'qty_available': 1,
+            'avg_cost': 50,
+        }])
+        product_companies = product_avco.with_context(allowed_company_ids=[c1.id, c2.id])
+        product_companies.invalidate_recordset(fnames=['total_value'])
+        self.assertRecordValues(product_companies, [{
+            'total_value': 70,  # sum of both total_values
+            'qty_available': 3,
+            'avg_cost': 23.33,
+        }])
+
+    def test_multi_company_fifo_stack_size(self):
+        """ Check that when multiple companies are selected, the size of the fifo stack
+        only counts the on-hand quantity of the main company
+        """
+        self.product_fifo.categ_id.with_company(self.other_company).property_cost_method = 'fifo'
+
+        self._make_in_move(product=self.product_fifo, quantity=10.0, unit_cost=5.0)
+        self._make_in_move(product=self.product_fifo, quantity=10.0, unit_cost=8.0)
+        self._make_out_move(product=self.product_fifo, quantity=10.0)
+        self._make_in_move(product=self.product_fifo, quantity=10.0, unit_cost=100.0, company=self.other_company)
+
+        out_move = self.env['stock.move'].create({
+            'product_id': self.product_fifo.id,
+            'location_id': self.stock_location.id,
+            'location_dest_id': self.customer_location.id,
+            'product_uom_qty': 1,
+            'company_id': self.company.id,
+        })
+        out_move_with_comp = out_move.with_company(self.company).with_context(allowed_company_ids=[self.company.id, self.other_company.id])
+        out_move_with_comp._action_confirm()
+        out_move_with_comp._action_assign()
+        out_move_with_comp.move_line_ids.quantity = 1.0
+        out_move_with_comp.picked = True
+        out_move_with_comp._action_done()
+
+        self.assertEqual(out_move_with_comp.value, -8)

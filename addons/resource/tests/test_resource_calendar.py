@@ -3,6 +3,7 @@ from datetime import datetime, UTC
 from zoneinfo import ZoneInfo
 
 from odoo.exceptions import UserError
+from odoo.fields import Command
 from odoo.tests import Form
 from odoo.tests.common import tagged, TransactionCase
 
@@ -125,6 +126,94 @@ class TestResourceCalendar(TransactionCase):
             '2019-05-31': False,
         }
         self.assertEqual(days, expected_res)
+
+    def test_company_leave_applies_to_resource_without_company(self):
+        """ A time off set on no resource blocks resources that have no company. """
+        calendar = self.env['resource.calendar'].create({
+            'name': 'Tennis Courts',
+            'company_id': False,
+            'attendance_ids': [Command.clear()] + [
+                Command.create({
+                    'dayofweek': str(weekday),
+                    'hour_from': 8,
+                    'hour_to': 18,
+                })
+                for weekday in range(5)
+            ],
+        })
+        resource = self.env['resource.resource'].create({
+            'name': 'Court 1',
+            'company_id': False,
+            'calendar_id': calendar.id,
+            'tz': 'UTC',
+        })
+        # Wednesday 10:00 -> 12:00, inside the working hours of the calendar
+        date_from = datetime(2019, 5, 29, 10, 0, 0).astimezone(UTC)
+        date_to = datetime(2019, 5, 29, 12, 0, 0).astimezone(UTC)
+
+        work_intervals = calendar._work_intervals_batch(date_from, date_to, {UTC: resource})
+        self.assertTrue(work_intervals[resource.id], "the resource should work before any time off is created")
+
+        leave = self.env['resource.calendar.leaves'].create({
+            'name': 'Closed for holidays',
+            'calendar_id': calendar.id,
+            'date_from': datetime(2019, 5, 29, 8, 0, 0),
+            'date_to': datetime(2019, 5, 29, 18, 0, 0),
+        })
+        self.assertEqual(leave.company_id, self.env.company, "a time off on a calendar without company falls back on the current company")
+
+        work_intervals = calendar._work_intervals_batch(date_from, date_to, {UTC: resource})
+        self.assertFalse(work_intervals[resource.id], "the resource should be off, its lack of company should not discard the time off")
+
+    def test_company_leave_skips_resource_of_another_company(self):
+        """ A time off of a company, set on no resource, does not block a resource of another company. """
+        other_company = self.env['res.company'].create({'name': 'Other Company'})
+        calendar = self.env['resource.calendar'].create({
+            'name': 'Tennis Courts',
+            'company_id': False,
+        })
+        resource = self.env['resource.resource'].create({
+            'name': 'Court 1',
+            'company_id': self.env.company.id,
+            'calendar_id': calendar.id,
+            'tz': 'UTC',
+        })
+        leave = self.env['resource.calendar.leaves'].with_company(other_company).create({
+            'name': 'Closed for holidays',
+            'calendar_id': False,
+            'date_from': datetime(2019, 5, 29, 8, 0, 0),
+            'date_to': datetime(2019, 5, 29, 18, 0, 0),
+        })
+        self.assertEqual(leave.company_id, other_company)
+        date_from = datetime(2019, 5, 29, 10, 0, 0).astimezone(UTC)
+        date_to = datetime(2019, 5, 29, 12, 0, 0).astimezone(UTC)
+        leave_intervals = calendar._leave_intervals_batch(date_from, date_to, {UTC: resource})
+        self.assertFalse(leave_intervals[resource.id], "the time off of another company should not apply")
+
+    def test_calendar_leave_applies_to_resource_of_another_calendar(self):
+        """ A time off set on no resource and on a calendar applies when this calendar is computed for a resource of another calendar. """
+        calendar, other_calendar = self.env['resource.calendar'].create([
+            {'name': 'Tennis Courts', 'company_id': False},
+            {'name': 'Padel Courts', 'company_id': False},
+        ])
+        resource = self.env['resource.resource'].create({
+            'name': 'Court 1',
+            'company_id': False,
+            'calendar_id': other_calendar.id,
+            'tz': 'UTC',
+        })
+        self.env['resource.calendar.leaves'].create({
+            'name': 'Closed for holidays',
+            'calendar_id': calendar.id,
+            'date_from': datetime(2019, 5, 29, 8, 0, 0),
+            'date_to': datetime(2019, 5, 29, 18, 0, 0),
+        })
+        date_from = datetime(2019, 5, 29, 10, 0, 0).astimezone(UTC)
+        date_to = datetime(2019, 5, 29, 12, 0, 0).astimezone(UTC)
+        leave_intervals = calendar._leave_intervals_batch(date_from, date_to, {UTC: resource})
+        self.assertTrue(leave_intervals[resource.id], "the time off of the computed calendar should apply")
+        leave_intervals = other_calendar._leave_intervals_batch(date_from, date_to, {UTC: resource})
+        self.assertFalse(leave_intervals[resource.id], "the time off of another calendar should not apply")
 
     def test_resource_calendar_form_view(self):
         calendar = self.env['resource.calendar'].create({
@@ -331,6 +420,62 @@ class TestResourceCalendarReference(TransactionCase):
         })
         self.assertFalse(no_company.reference_calendar_id)
         self.assertRecordValues(no_company, [{'full_time_required_hours': 20, 'is_fulltime': True}])
+
+    def test_work_time_rate_above_full_time(self):
+        """ A calendar working more hours than its reference keeps a work time rate above 100% once saved and
+        is full time. The default calendar of the company is its own reference: the rate shown in its form is
+        the saved one, 100%, unless another reference calendar is set on it. """
+        company_calendar = self.env.company.resource_calendar_id
+        company_calendar.write({
+            'reference_calendar_id': False,
+            'attendance_ids': [(5, 0, 0)] + [
+                (0, 0, {'dayofweek': day, 'hour_from': 8, 'hour_to': 16}) for day in '01234'
+            ],
+        })
+        with Form(self.env['resource.calendar']) as calendar_form:
+            calendar_form.name = '45 hours'
+            with calendar_form.attendance_ids.new() as attendance:
+                attendance.dayofweek = '5'
+                attendance.hour_from = 8
+                attendance.hour_to = 13
+            self.assertAlmostEqual(calendar_form.work_time_rate, 1.125)
+        calendar_45 = calendar_form.record
+        self.assertRecordValues(calendar_45, [{'full_time_required_hours': 40, 'work_time_rate': 1.125, 'is_fulltime': True}])
+
+        with Form(company_calendar) as calendar_form:
+            with calendar_form.attendance_ids.new() as attendance:
+                attendance.dayofweek = '5'
+                attendance.hour_from = 8
+                attendance.hour_to = 13
+            self.assertEqual(calendar_form.work_time_rate, 1)
+        self.assertRecordValues(company_calendar, [{'full_time_required_hours': 45, 'work_time_rate': 1, 'is_fulltime': True}])
+        self.assertRecordValues(calendar_45, [{'full_time_required_hours': 45, 'work_time_rate': 1}])
+
+        calendar_40 = self.env['resource.calendar'].create({
+            'name': '40 hours',
+            'attendance_ids': [(5, 0, 0)] + [
+                (0, 0, {'dayofweek': day, 'hour_from': 8, 'hour_to': 16}) for day in '01234'
+            ],
+        })
+        with Form(company_calendar) as calendar_form:
+            calendar_form.reference_calendar_id = calendar_40
+            self.assertAlmostEqual(calendar_form.work_time_rate, 1.125)
+        self.assertRecordValues(company_calendar, [{'full_time_required_hours': 40, 'work_time_rate': 1.125, 'is_fulltime': True}])
+
+        no_company = self.env['resource.calendar'].create({
+            'name': 'Without company',
+            'company_id': False,
+            'attendance_ids': [(5, 0, 0)] + [
+                (0, 0, {'dayofweek': day, 'hour_from': 8, 'hour_to': 16}) for day in '01234'
+            ],
+        })
+        with Form(no_company) as calendar_form:
+            with calendar_form.attendance_ids.new() as attendance:
+                attendance.dayofweek = '5'
+                attendance.hour_from = 8
+                attendance.hour_to = 13
+            self.assertEqual(calendar_form.work_time_rate, 1)
+        self.assertRecordValues(no_company, [{'full_time_required_hours': 45, 'work_time_rate': 1, 'is_fulltime': True}])
 
     def test_copy_calendar_rates(self):
         """ The rates of a fixed calendar are computed from the attendances of the copy, those of a

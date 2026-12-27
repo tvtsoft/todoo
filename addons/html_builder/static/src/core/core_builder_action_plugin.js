@@ -72,7 +72,12 @@ function getStyleValue(el, styleName) {
     return cssValues.join(" ");
 }
 
-function setStyle(el, styleName, value, { extraClass, force = false, allowImportant = true } = {}) {
+export function setStyle(
+    el,
+    styleName,
+    value,
+    { extraClass, force = false, allowImportant = true } = {}
+) {
     const computedStyle = window.getComputedStyle(el);
     const cssProps = CSS_SHORTHANDS[styleName] || [styleName];
     // Always reset the inline style first to not put inline style on an
@@ -284,7 +289,7 @@ export class StyleAction extends BuilderAction {
             }
             return value;
         } else if (styleName === "row-gap" || styleName === "column-gap") {
-            return parseInt(getStyleValue(el, styleName)) || 0;
+            return parseFloat(getStyleValue(el, styleName)) || 0;
         } else if (styleName === "width") {
             return el.style.width;
         } else if (styleName === "background-color") {

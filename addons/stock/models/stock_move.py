@@ -200,7 +200,7 @@ class StockMove(models.Model):
     show_quant = fields.Boolean("Show Quant", compute="_compute_show_info")
     show_lots_m2o = fields.Boolean("Show lot_id", compute="_compute_show_info")
     show_lots_text = fields.Boolean("Show lot_name", compute="_compute_show_info")
-    scrap_reason_tag_ids = fields.Many2many('stock.scrap.reason.tag', string='Scrap Reason')
+    scrap_reason_tag_ids = fields.Many2many('stock.scrap.reason.tag', string='Scrap Reason', copy=False)
     should_replenish_scrapped = fields.Boolean('Should Replenish')
 
     _product_location_index = models.Index("(product_id, location_id, location_dest_id, company_id, state)")
@@ -713,9 +713,10 @@ Please change the quantity done or the rounding precision in your settings.""",
                     for quant in quants_to_reserve:
                         if reserved and product.uom_id.compare(extra_uom_qty, 0.0) <= 0:
                             break
-                        if not quant.lot_id or product.uom_id.compare(quant.available_quantity, 0.0) <= 0:
+                        quant_qty = quant.quantity if move.is_scrap else quant.available_quantity
+                        if not quant.lot_id or product.uom_id.compare(quant_qty, 0.0) <= 0:
                             continue
-                        quantity_to_reserve = min(quant.available_quantity, max(extra_uom_qty if reserved else extra_uom_qty + 1, 1))
+                        quantity_to_reserve = min(quant_qty, max(extra_uom_qty if reserved else extra_uom_qty + 1, 1))
                         if product.uom_id.compare(quantity_to_reserve, 0.0) > 0:
                             move_line_vals = self._prepare_move_line_vals(quantity=quantity_to_reserve, reserved_quant=quant)
                             move_line_vals.update({'lot_id': lot.id, 'lot_name': lot.name})
@@ -826,9 +827,11 @@ Please change the quantity done or the rounding precision in your settings.""",
                 move.location_id.name, move.location_dest_id.name)
 
     def _set_references(self):
-        for move in self:
-            if not move.reference_ids and move.picking_id:
-                move.reference_ids = move.picking_id.reference_ids
+        moves = self.filtered(lambda m: not m.reference_ids and m.picking_id)
+        for picking, group_moves in moves.grouped('picking_id').items():
+            if not picking.reference_ids:
+                continue
+            group_moves.reference_ids = picking.reference_ids
 
     @api.depends('product_id', 'picking_type_id', 'description_picking_manual')
     def _compute_description_picking(self):
@@ -918,14 +921,10 @@ Please change the quantity done or the rounding precision in your settings.""",
                     move_to_check_location.move_orig_ids = [Command.clear()]
                     ml.unlink()
         if 'location_id' in vals or 'location_dest_id' in vals:
-            wh_by_moves = defaultdict(self.env['stock.move'].browse)
-            for move in self:
-                move_warehouse = move.location_id.warehouse_id or move.location_dest_id.warehouse_id
-                if move_warehouse == move.warehouse_id:
-                    continue
-                wh_by_moves[move_warehouse] |= move
-            for warehouse, moves in wh_by_moves.items():
-                moves.warehouse_id = warehouse.id
+            warehouse2moves = self.grouped(lambda move: move.location_id.warehouse_id or move.location_dest_id.warehouse_id)
+            for warehouse, moves in warehouse2moves.items():
+                if moves_to_update := moves.filtered(lambda move: move.warehouse_id != warehouse):
+                    moves_to_update.warehouse_id = warehouse
         if receipt_moves_to_reassign:
             receipt_moves_to_reassign._action_assign()
         if ('product_id' in vals or 'state' in vals or 'date' in vals or 'product_uom_qty' in vals or
@@ -933,7 +932,7 @@ Please change the quantity done or the rounding precision in your settings.""",
             self._update_orderpoints()
         if 'picking_id' in vals:
             self._set_references()
-        if self.env.user.has_group('stock.group_stock_picking_batch') and\
+        if self.env['stock.picking']._is_batch_feature_enabled() and\
            'state' in vals and vals['state'] in ('partially_available', 'assigned'):
             for picking in self.picking_id:
                 if picking.state != 'assigned':
@@ -950,6 +949,7 @@ Please change the quantity done or the rounding precision in your settings.""",
         orderpoints = self._get_orderpoints_to_update()
         orderpoints.invalidate_recordset(['qty_to_order', 'qty_forecast'])
         self.env.add_to_compute(self.env['stock.warehouse.orderpoint']._fields['qty_to_order_computed'], orderpoints)
+        self.env.add_to_compute(self.env['stock.warehouse.orderpoint']._fields['deadline_date'], orderpoints)
 
     def _get_orderpoints_to_update(self):
         domains = []
@@ -1199,13 +1199,13 @@ Please change the quantity done or the rounding precision in your settings.""",
         assert mode in ('generate', 'import')
         default_vals = {}
 
-        def generate_lot_qty(quantity, qty_per_lot):
+        def generate_lot_qty(quantity, qty_per_lot, uom):
             if qty_per_lot <= 0:
                 raise UserError(_("The quantity per lot should always be a positive value."))
             line_count = int(quantity // qty_per_lot)
             leftover = quantity % qty_per_lot
             qty_array = [qty_per_lot] * line_count
-            if leftover:
+            if not uom.is_zero(leftover):
                 qty_array.append(leftover)
             return qty_array
 
@@ -1219,7 +1219,8 @@ Please change the quantity done or the rounding precision in your settings.""",
                 default_vals[remove_prefix(key, 'default_')] = context_data[key]
 
         if default_vals['tracking'] == 'lot' and mode == 'generate':
-            lot_qties = generate_lot_qty(default_vals['quantity'], count)
+            product = self.env['product.product'].browse(default_vals['product_id'])
+            lot_qties = generate_lot_qty(default_vals['quantity'], count, product.uom_id)
         else:
             lot_qties = [1] * count
 
@@ -1597,6 +1598,8 @@ Please change the quantity done or the rounding precision in your settings.""",
         keys = (self.reference_ids, self.location_id, self.location_dest_id, self.picking_type_id, self.priority)
         if self.move_orig_ids.picking_id and not self.reference_ids:
             keys += (self.move_orig_ids.picking_id, )
+        if self.partner_id and not self.reference_ids:
+            keys += (self.partner_id,)
         return keys
 
     def _search_picking_for_assignation_domain(self):
@@ -1611,7 +1614,7 @@ Please change the quantity done or the rounding precision in your settings.""",
         if self.partner_id:
             picking_partner_id = self._get_picking_partner().id
             domain = Domain.AND([domain, [('partner_id', '=', picking_partner_id)]])
-        if self.env.user.has_group('stock.group_stock_picking_batch'):
+        if self.env['stock.picking']._is_batch_feature_enabled():
             domain = Domain.AND([
                 domain,
                 ['|', ('batch_id', '=', False), ('batch_id.is_wave', '=', False)],
@@ -1672,7 +1675,7 @@ Please change the quantity done or the rounding precision in your settings.""",
         return vals
 
     def _assign_picking_post_process(self, new=False):
-        if self.env.user.has_group('stock.group_stock_picking_batch'):
+        if self.env['stock.picking']._is_batch_feature_enabled():
             for picking in self.picking_id:
                 picking._find_auto_batch()
         pass
@@ -2271,7 +2274,7 @@ Please change the quantity done or the rounding precision in your settings.""",
             self.picking_id._check_entire_pack()
         StockMove.browse(moves_to_redirect).move_line_ids._apply_putaway_strategy()
 
-        if self.env.user.has_group('stock.group_stock_picking_batch'):
+        if self.env['stock.picking']._is_batch_feature_enabled():
             self.move_line_ids._auto_wave()
 
     def _action_cancel(self):
@@ -2467,6 +2470,7 @@ Please change the quantity done or the rounding precision in your settings.""",
         orderpoints = self._get_orderpoints_to_update()
         res = super().unlink()
         self.env.add_to_compute(self.env['stock.warehouse.orderpoint']._fields['qty_to_order_computed'], orderpoints)
+        self.env.add_to_compute(self.env['stock.warehouse.orderpoint']._fields['deadline_date'], orderpoints)
         return res
 
     def _prepare_move_split_vals(self, qty):
@@ -2707,9 +2711,15 @@ Please change the quantity done or the rounding precision in your settings.""",
                     ('location_dest_id', '=', move.location_dest_id.id),
                     ('action', '!=', 'push')
                 ]
+                warehouse = move.warehouse_id or move.picking_type_id.warehouse_id
+                rule = self.env['stock.rule']
                 if picking_type_code:
                     domain.append(('picking_type_id.code', '=', picking_type_code))
-                rule = self.env['stock.rule']._search_rule(False, move.packaging_uom_id, product_id, move.warehouse_id or move.picking_type_id.warehouse_id, domain)
+                elif move.picking_type_id:
+                    # Several rules can match, prefer one of the same operation type as the move.
+                    rule = self.env['stock.rule']._search_rule(False, move.packaging_uom_id, product_id, warehouse, domain + [('picking_type_id.code', '=', move.picking_type_id.code)])
+                if not rule:
+                    rule = self.env['stock.rule']._search_rule(False, move.packaging_uom_id, product_id, warehouse, domain)
                 if rule:
                     break
                 location = location.location_id
@@ -2813,7 +2823,7 @@ Please change the quantity done or the rounding precision in your settings.""",
         target_field = "move_orig_ids" if origin else "move_dest_ids"
         if not seen:
             seen = OrderedSet()
-        unseen = OrderedSet(self.ids) - seen
+        unseen = OrderedSet(move_id for move_id in self.ids if move_id not in seen)
         if not unseen:
             return seen
         seen.update(unseen)
@@ -2828,7 +2838,12 @@ Please change the quantity done or the rounding precision in your settings.""",
         :rtype: defaultdict
         """
         wh_location_query = self.env['stock.location']._search([('id', 'child_of', warehouse.view_location_id.id)])
-        forecast_lines = self.env['stock.forecasted_product_product']._get_report_lines(False, self.product_id.ids, wh_location_query, location_id or warehouse.lot_stock_id, read=False)
+        # Only the lines of the moves in `self` are read back below, so let the
+        # report skip building the lines of the other outgoing moves.
+        report = self.env['stock.forecasted_product_product'].with_context(
+            forecast_availability_move_ids=frozenset(self._ids),
+        )
+        forecast_lines = report._get_report_lines(False, self.product_id.ids, wh_location_query, location_id or warehouse.lot_stock_id, read=False)
         result = defaultdict(lambda: (0.0, False))
         for line in forecast_lines:
             move_out = line.get('move_out')
@@ -2917,6 +2932,16 @@ Please change the quantity done or the rounding precision in your settings.""",
     def _visible_quantity(self):
         self.ensure_one()
         return self.quantity
+
+    def _is_return(self):
+        """ A return of a return is a new shipment, so only odd positions in a return chain are returns """
+        self.ensure_one()
+        seen = set()
+        move = self
+        while move.origin_returned_move_id and move.id not in seen:
+            seen.add(move.id)
+            move = move.origin_returned_move_id
+        return len(seen) % 2 == 1
 
     def _is_incoming(self):
         self.ensure_one()

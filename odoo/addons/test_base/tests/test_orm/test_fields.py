@@ -11,7 +11,7 @@ from PIL import Image
 from odoo import Command, fields, models
 from odoo.exceptions import AccessError, MissingError, UserError, ValidationError
 from odoo.fields import Domain
-from odoo.tests import TransactionCase, tagged, users
+from odoo.tests import TransactionCase, new_test_user, tagged, users
 from odoo.tools import BinaryBytes, SQL, float_repr, mute_logger
 from odoo.tools.image import binary_to_image, image_data_uri
 
@@ -1920,8 +1920,8 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
             '!=': (tag1.id, tag2.id, False),
             'in': ([tag1.id, tag2.id], [tag2.id, False], [False], []),
             'not in': ([tag1.id, tag2.id], [tag2.id, False], [False], []),
-            'any': ([('name', '=', tag1.name)], [('name', '=', False)], []),
-            'not any': ([('name', '=', tag1.name)], [('name', '=', False)], []),
+            'any': ([('name', '=', tag1.name)], [('name', '=', False)], [('name', '!=', tag1.name)], []),
+            'not any': ([('name', '=', tag1.name)], [('name', '=', False)], [('name', '!=', tag1.name)], []),
         })
 
         company0 = self.env.ref('base.main_company')
@@ -3388,6 +3388,37 @@ class TestFields(TransactionCaseWithUserDemo, TransactionExpressionCase):
             [rec.no_expand for rec in search_records_desc],
             ['a', 'b', 'c'],
             "Search DESC should reverse the selection definition sequence.",
+        )
+
+    def test_selection_ordering_order_by_key(self):
+        Model = self.env['test_orm.mixed']
+
+        records = Model.create([
+            {'selection_ordered_by_key': 'a'},
+            {'selection_ordered_by_key': 'b'},
+            {'selection_ordered_by_key': 'z'},
+        ])
+
+        # ASC
+        search_records = Model.search(
+            domain=[('id', 'in', records.ids)],
+            order='selection_ordered_by_key ASC',
+        )
+        self.assertEqual(
+            search_records.mapped('selection_ordered_by_key'),
+            ['a', 'b', 'z'],
+            "Search ASC should follow the selection key alphabetical order.",
+        )
+
+        # DESC
+        search_records_desc = Model.search(
+            domain=[('id', 'in', records.ids)],
+            order='selection_ordered_by_key DESC',
+        )
+        self.assertEqual(
+            search_records_desc.mapped('selection_ordered_by_key'),
+            ['z', 'b', 'a'],
+            "Search DESC should follow the selection key reverse alphabetical order.",
         )
 
 
@@ -5465,6 +5496,17 @@ class TestPrecompute(TransactionCase):
         # check the number of queries: 1 SELECT + 1 INSERT
         with self.assertQueryCount(2):
             model.create([{'partner_id': pid} for pid in partners.ids])
+
+    def test_precompute_new_inaccessible_relational_value(self):
+        """ Precomputing fields builds a new record from the create values,
+        including the magic fields, so new() must not check the access to
+        relational values the user cannot read. """
+        user = new_test_user(self.env, login='precompute_user', groups='base.group_user')
+        partner = self.env['res.partner'].create({'name': 'Foo'})
+        model = self.env['test_orm.precompute'].with_user(user)
+        with patch.object(model._fields['partner_id'], 'groups', 'base.group_system'):
+            record = model.new({'name': 'Foo', 'partner_id': partner.id})
+            self.assertEqual(record.sudo().partner_id, partner)
 
     def test_precompute_monetary(self):
         """Make sure the rounding of monetaries correctly prefetches currency fields"""

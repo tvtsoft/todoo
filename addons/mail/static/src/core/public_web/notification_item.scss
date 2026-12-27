@@ -8,6 +8,9 @@
     &:not(.o-interest) {
         opacity: var(--mail-NotificationItem-notInterestOpacity, .875);
     }
+    &.focus:focus-visible, .o-mail-Discuss &:focus-visible {
+        outline-color: rgba($o-action, var(--mail-NotificationItem-activeOutlineOpacity, .5));
+    }
     &:hover, &.o-active, .o-mail-MessagingMenuItem[data-right-clicking] & {
 
         &:not(:has(.o-mail-MessagingMenu-actions button:hover)), &.o-active {
@@ -25,7 +28,7 @@
 .o-mail-NotificationItem-badge {
     padding: 3px 6px !important;
     &.o-discuss-badge:not(.o-important) {
-        --o-discuss-badge-bg: #{var(--mail-Notification-badgeMutedBg, $gray-500)};
+        --o-discuss-badge-bg: #{var(--mail-Notification-badgeMutedBg, $gray-600)};
     }
 }
 

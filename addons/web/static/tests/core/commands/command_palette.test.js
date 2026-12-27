@@ -486,6 +486,32 @@ test("check the concurrency during a research", async () => {
     expect.verifySteps(["b"]);
 });
 
+test("press enter on a preview command during a research", async () => {
+    await mountWithCleanup(MainComponentsContainer);
+    const searchDef = Promise.withResolvers();
+    const makeCommand = (name) => ({ name, action: () => expect.step(name) });
+    const providers = [
+        {
+            namespace: "@",
+            provide: async () => {
+                await searchDef.promise;
+                return ["c", "a", "b"].map(makeCommand);
+            },
+            providePreview: () => ["a", "b"].map(makeCommand),
+        },
+    ];
+    getService("dialog").add(CommandPalette, { config: { providers } });
+    await animationFrame();
+    await click(".o_command_palette_search input");
+    await edit("@x");
+    await animationFrame();
+    expect(queryAllTexts(".o_command")).toEqual(["a", "b"]);
+    await press("arrowdown");
+    await press("enter");
+    await animationFrame();
+    expect.verifySteps(["b"]);
+});
+
 test("open the command palette with a searchValue already in the searchbar", async () => {
     await mountWithCleanup(MainComponentsContainer);
     const action = () => {};
@@ -982,6 +1008,7 @@ test("keyboard navigation scroll", async () => {
     // element out of bounds
     queryAll(".o_command").forEach((e) => (e.style.height = "50px"));
     queryOne(".o_command_palette_listbox").style.maxHeight = "150px";
+    queryOne(".o_command_palette_listbox").style.padding = "0";
     queryOne(".o_command_category").style.padding = "0";
     expect(".o_command_palette").toHaveCount(1);
     expect(".o_command").toHaveCount(4);
@@ -1584,4 +1611,26 @@ test("display spinner while loading results from providers", async () => {
     await animationFrame();
     expect(".o_command_palette_search i[data-icon='search']").toHaveCount(1);
     expect(".o_command_palette_search i[data-icon='autorenew']").toHaveCount(0);
+});
+
+test("closing the palette cancels a pending search", async () => {
+    await mountWithCleanup(MainComponentsContainer);
+    const provide = () => {
+        expect.step("provide");
+        return [];
+    };
+    getService("dialog").add(CommandPalette, {
+        config: {
+            configByNamespace: { "@": { debounceDelay: 500 } },
+            providers: [{ namespace: "@", provide }],
+        },
+    });
+    await animationFrame();
+    await click(".o_command_palette_search input");
+    await edit("@user");
+    await press("escape");
+    await animationFrame();
+    expect(".o_command_palette").toHaveCount(0);
+    await advanceTime(500);
+    expect.verifySteps([]);
 });

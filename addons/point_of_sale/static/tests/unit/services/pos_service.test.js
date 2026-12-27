@@ -1,14 +1,18 @@
 import { test, expect, describe } from "@odoo/hoot";
+import { advanceTime, animationFrame } from "@odoo/hoot-mock";
 import { getFilledOrder, setupPosEnv, createPaymentLine } from "../utils";
 import { definePosModels } from "../data/generate_model_definitions";
-import { ConnectionLostError } from "@web/core/network/rpc";
+import { ConnectionLostError, rpcBus } from "@web/core/network/rpc";
 import {
     getStrNotes,
     filterChangeByCategories,
 } from "@point_of_sale/app/models/utils/order_change";
+import { downloadFile } from "@web/core/network/download";
 import { prepareRoundingVals } from "../accounting/utils";
 import { getService, patchWithCleanup } from "@web/../tests/web_test_helpers";
 import { localization } from "@web/core/l10n/localization";
+import { location } from "@web/core/browser/browser";
+import { patch } from "@web/core/utils/patch";
 import { PosNumberBufferPlugin } from "@point_of_sale/app/plugins/pos_number_buffer_plugin";
 
 const { DateTime } = luxon;
@@ -32,7 +36,7 @@ describe("pos_store.js", () => {
         const order = await getFilledOrder(store);
         store.navigate("ProductScreen", { orderUuid: order.uuid });
 
-        store.clickSaveOrder();
+        await store.clickSaveOrder();
         const newOrder = store.getOrder();
         expect(newOrder.uuid).not.toBe(order.uuid);
         expect(store.router.currentScreenParams().orderUuid).toBe(newOrder.uuid);
@@ -275,6 +279,124 @@ describe("pos_store.js", () => {
             expect(secondPayload.lines[0][0]).toBe(1);
         });
 
+        test("order is synced again once a lost sync request is followed by a successful heartbeat", async () => {
+            const store = await setupPosEnv();
+            const order = await getFilledOrder(store);
+
+            let syncCallCount = 0;
+            const originalCall = store.data.call.bind(store.data);
+            store.data.call = async (model, method, args, kwargs) => {
+                if (model === "pos.order" && method === "sync_from_ui") {
+                    syncCallCount += 1;
+                    if (syncCallCount === 1) {
+                        const error = new ConnectionLostError("/web/dataset/call_kw");
+                        rpcBus.trigger("RPC:RESPONSE", {
+                            data: { params: { model, method } },
+                            settings: {},
+                            error,
+                        });
+                        throw error;
+                    }
+                }
+                return originalCall(model, method, args, kwargs);
+            };
+
+            await store.syncAllOrders({ orders: [order] });
+            expect(store.data.network.offline).toBe(false);
+            expect(order.isSynced).toBe(false);
+
+            await advanceTime(1000);
+            expect(syncCallCount).toBe(1);
+
+            await advanceTime(10000);
+            await advanceTime(1000);
+
+            expect(syncCallCount).toBe(2);
+            expect(order.isSynced).toBe(true);
+            expect(store.getPendingOrder().orderToCreate).toHaveLength(0);
+        });
+
+        test("an updated order is synced again once a lost sync request is followed by a successful heartbeat", async () => {
+            const store = await setupPosEnv();
+            const order = await getFilledOrder(store);
+            await store.syncAllOrders({ orders: [order] });
+            expect(order.isSynced).toBe(true);
+            await store.addLineToOrder(
+                { product_tmpl_id: store.models["product.template"].get(5), qty: 1 },
+                order
+            );
+            expect(order.isDirty()).toBe(true);
+
+            let syncCallCount = 0;
+            const originalCall = store.data.call.bind(store.data);
+            store.data.call = async (model, method, args, kwargs) => {
+                if (model === "pos.order" && method === "sync_from_ui") {
+                    syncCallCount += 1;
+                    if (syncCallCount === 1) {
+                        const error = new ConnectionLostError("/web/dataset/call_kw");
+                        rpcBus.trigger("RPC:RESPONSE", {
+                            data: { params: { model, method } },
+                            settings: {},
+                            error,
+                        });
+                        throw error;
+                    }
+                }
+                return originalCall(model, method, args, kwargs);
+            };
+
+            await store.syncAllOrders({ orders: [order] });
+            expect(order.isDirty()).toBe(true);
+
+            await advanceTime(10000);
+            await advanceTime(1000);
+
+            expect(syncCallCount).toBe(2);
+            expect(order.isDirty()).toBe(false);
+        });
+
+        test("a pending order deletion is sent only once", async () => {
+            const store = await setupPosEnv();
+            const order = await getFilledOrder(store);
+            await store.syncAllOrders({ orders: [order] });
+            expect(order.isSynced).toBe(true);
+            const orderId = order.id;
+
+            const cancelCalls = [];
+            const originalCall = store.data.call.bind(store.data);
+            store.data.call = async (model, method, args, kwargs) => {
+                if (model === "pos.order" && method === "cancel_order_from_pos") {
+                    cancelCalls.push(args[0]);
+                }
+                return originalCall(model, method, args, kwargs);
+            };
+
+            store.removeOrder(order);
+            await advanceTime(200);
+            await store.syncAllOrders();
+
+            expect(cancelCalls).toEqual([[orderId]]);
+            expect(store.getOrderIdsToDelete()).toEqual([]);
+        });
+
+        test("a lost pending order deletion does not prevent orders from being synced", async () => {
+            const store = await setupPosEnv();
+            const order = await getFilledOrder(store);
+            store.addPendingOrder([999], true);
+
+            const originalCall = store.data.call.bind(store.data);
+            store.data.call = async (model, method, args, kwargs) => {
+                if (model === "pos.order" && method === "cancel_order_from_pos") {
+                    throw new ConnectionLostError("/web/dataset/call_kw");
+                }
+                return originalCall(model, method, args, kwargs);
+            };
+
+            await store.syncAllOrders({ orders: [order] });
+            expect(order.isSynced).toBe(true);
+            expect(store.getOrderIdsToDelete()).toEqual([999]);
+        });
+
         test("insync order should not be re-synced", async () => {
             const store = await setupPosEnv();
             const order = await getFilledOrder(store);
@@ -337,6 +459,26 @@ describe("pos_store.js", () => {
         expect(lastOrderLine.attribute_value_ids).toHaveLength(1);
         expect(lastOrderLine.attribute_value_ids[0].id).toBe(12);
         expect(lastOrderLine.attribute_value_ids[0].name).toBe("Male");
+        expect(lastOrderLine.getFullProductName()).toBe("Single attribute");
+    });
+
+    test("addLineToCurrentOrder names the line with chosen and custom attribute values", async () => {
+        const store = await setupPosEnv();
+        store.setOrder(null);
+        const cake = store.models["product.template"].get(51);
+
+        await store.addLineToCurrentOrder({
+            product_tmpl_id: cake,
+            payload: {
+                attribute_value_ids: [5, 7],
+                attribute_custom_values: { 7: "Happy birthday" },
+                price_extra: 0,
+                qty: 1,
+            },
+        });
+        expect(store.getOrder().lines[0].getFullProductName()).toBe(
+            "Cake (Chocolate, Customization: Yes: Happy birthday)"
+        );
     });
 
     test("getPreparationChangesNoPrepCateg", async () => {
@@ -589,6 +731,38 @@ describe("pos_store.js", () => {
         expect(products[0].id).toBe(6);
     });
 
+    test("falls back to all products when the selected category becomes empty", async () => {
+        const store = await setupPosEnv();
+        const product = store.models["product.template"].get(12);
+        const category = product.pos_categ_ids[0];
+        let onSave;
+
+        patchWithCleanup(store.action, {
+            doAction(action, options) {
+                if (action === "point_of_sale.product_template_action_edit_pos") {
+                    onSave = options.props.onSave;
+                }
+            },
+        });
+        patchWithCleanup(store.data, {
+            loadRecordsFromPos: async () => {
+                store.models.connectNewData({
+                    "product.template": [{ ...product.raw, pos_categ_ids: [] }],
+                });
+                return { "product.template.attribute.value": [] };
+            },
+        });
+
+        store.setSelectedCategory(category.id);
+        expect(store.selectedCategory.id).toBe(category.id);
+
+        await store.editProduct(product);
+        await onSave({ evalContext: { id: product.id } });
+
+        expect(store.selectedCategory).toBe(undefined);
+        expect(store.productsToDisplay.length).toBeGreaterThan(0);
+    });
+
     test("productToDisplayByCateg", async () => {
         const store = await setupPosEnv();
 
@@ -654,6 +828,40 @@ describe("pos_store.js", () => {
         grouped = store.productToDisplayByCateg;
         expect(grouped).toHaveLength(1);
         expect(grouped[0][1].map((p) => p.id)).not.toInclude(specialProduct.id);
+    });
+
+    test("productToDisplayByCateg follows the category sequence tree", async () => {
+        const store = await setupPosEnv();
+        store.config.iface_group_by_categ = true;
+        const categories = store.models["pos.category"];
+        const products = store.models["product.template"];
+        const createCateg = (name, sequence, parent) =>
+            categories.create({ name, sequence, parent_id: parent?.id });
+        const rootA = createCateg("seq_root_a", -30);
+        const rootB = createCateg("seq_root_b", -20);
+        const childA2 = createCateg("seq_child_a2", 2, rootA);
+        const childA1 = createCateg("seq_child_a1", 1, rootA);
+        const childB1 = createCateg("seq_child_b1", 1, rootB);
+        for (const categ of [rootA, rootB, childA2, childA1, childB1]) {
+            products.create({
+                name: `${categ.name}_product`,
+                pos_categ_ids: [categ.id],
+                active: true,
+                available_in_pos: true,
+            });
+        }
+        const expectedIds = [rootA, childA1, childA2, rootB, childB1].map((c) => c.id);
+        const groupedIds = (grouped) =>
+            grouped.map(([id]) => id).filter((id) => expectedIds.includes(id));
+
+        expect(groupedIds(store.productToDisplayByCateg)).toEqual(expectedIds);
+
+        store.selectedCategory = rootA;
+        expect(groupedIds(store.productToDisplayByCateg)).toEqual([
+            rootA.id,
+            childA1.id,
+            childA2.id,
+        ]);
     });
 
     test("productToDisplayByCateg count", async () => {
@@ -739,6 +947,40 @@ describe("pos_store.js", () => {
         const newOrder = store.getOrder();
         expect(newOrder.uuid).not.toBe(order.uuid);
         expect(store.router.currentScreenParams().orderUuid).toBe(newOrder.uuid);
+    });
+
+    test("onDeleteOrder ignores a second deletion of the same order", async () => {
+        const store = await setupPosEnv();
+        const order = store.addNewOrder();
+        let deleteCount = 0;
+        patch(store, {
+            async deleteOrders() {
+                deleteCount++;
+                return super.deleteOrders(...arguments);
+            },
+        });
+
+        const [firstDeletion, secondDeletion] = await Promise.all([
+            store.onDeleteOrder(order),
+            store.onDeleteOrder(order),
+        ]);
+        expect(firstDeletion).toBe(true);
+        expect(secondDeletion).toBe(false);
+        expect(deleteCount).toBe(1);
+        expect(store.isOrderDeleting(order, false)).toBe(false);
+    });
+
+    test("syncAllOrders skips an order being deleted", async () => {
+        const store = await setupPosEnv();
+        const order = await getFilledOrder(store);
+
+        store.deletingOrders.add(order.uuid);
+        await store.syncAllOrders();
+        expect(order.isSynced).toBe(false);
+
+        // An explicit sync of the order still goes through (e.g. sending the cancellation in preparation)
+        await store.syncAllOrders({ orders: [order] });
+        expect(order.isSynced).toBe(true);
     });
 
     test("setNextOrderRefs", async () => {
@@ -883,6 +1125,28 @@ describe("pos_store.js", () => {
         // No refund + multiple payments
         createPaymentLine(store, order, card, { amount: -5 });
         expect(getOpts()).toEqual(expectedWithoutFastPM);
+    });
+
+    test("fast payment is never pay_later even when pay_later is first", async () => {
+        const store = await setupPosEnv();
+        const order = await getFilledOrder(store);
+
+        const payLaterMethod = store.models["pos.payment.method"].find(
+            (pm) => pm.type === "pay_later"
+        );
+        const cashMethod = store.models["pos.payment.method"].find((pm) => pm.name === "Cash");
+        const cardMethod = store.models["pos.payment.method"].find((pm) => pm.name === "Card");
+
+        store.config.payment_method_ids = [payLaterMethod.id, cashMethod.id, cardMethod.id];
+
+        payLaterMethod.sequence = -1;
+        cashMethod.sequence = 0;
+        cardMethod.sequence = 1;
+
+        const opts = store.getValidationOrderOptions({ order });
+        expect(opts.fastPaymentMethod).not.toBe(undefined);
+        expect(opts.fastPaymentMethod.type).not.toBe("pay_later");
+        expect(opts.fastPaymentMethod).toBe(cashMethod);
     });
 
     test("autoValidateOrder", async () => {
@@ -1067,6 +1331,7 @@ describe("pos_store.js", () => {
             patchWithCleanup(store.dialog, {
                 add(component, props) {
                     expect.step(props.title);
+                    props.cancel();
                 },
             });
 
@@ -1074,6 +1339,92 @@ describe("pos_store.js", () => {
             expect.verifySteps(["Reload Data"]);
             expect(store.models["pos.order"].get(order.id)).toBe(order);
             expect(order.isSynced).toBe(false);
+        });
+
+        const getPaidOrder = async (store) => {
+            const order = await getFilledOrder(store);
+            order.state = "paid";
+            store.models["pos.payment"].create({
+                amount: order.priceIncl,
+                pos_order_id: order,
+                payment_method_id: store.models["pos.payment.method"].find(
+                    (m) => m.name === "Cash"
+                ),
+            });
+            return order;
+        };
+        const reloadAndExport = async (store) => {
+            let file;
+            patchWithCleanup(store.data, {
+                async resetIndexedDB() {
+                    throw new Error("stop before leaving the page");
+                },
+            });
+            patchWithCleanup(store.dialog, {
+                add(component, props) {
+                    props.confirm();
+                },
+            });
+            patchWithCleanup(downloadFile, {
+                _download(data) {
+                    file = JSON.parse(data);
+                },
+            });
+            await expect(store.reloadData()).rejects.toThrow("stop before leaving the page");
+            return file;
+        };
+
+        test("exports the unsynced paid orders before reloading", async () => {
+            const store = await setupPosEnv();
+            const order = await getPaidOrder(store);
+            store.data.network.offline = true;
+            // Hoot stubs the IndexedDB layer, use the real synchronization
+            patchWithCleanup(store.data, {
+                synchronizeLocalDataInIndexedDB() {
+                    return this._synchronizeLocalDataInIndexedDB();
+                },
+            });
+
+            const file = await reloadAndExport(store);
+            expect(file["pos.order"].map((o) => o.uuid)).toEqual([order.uuid]);
+            expect(file["pos.order.line"].length).toBe(2);
+            expect(file["pos.payment"].length).toBe(1);
+        });
+
+        test("exports the unsynced paid orders when IndexedDB fails", async () => {
+            const store = await setupPosEnv();
+            const order = await getPaidOrder(store);
+            store.data.network.offline = true;
+            patchWithCleanup(store.data, {
+                synchronizeLocalDataInIndexedDB() {
+                    return this._synchronizeLocalDataInIndexedDB();
+                },
+            });
+            patchWithCleanup(store.data.indexedDB, {
+                async create() {
+                    return [{ status: "rejected", reason: "IndexedDB transaction timeout" }];
+                },
+            });
+
+            const file = await reloadAndExport(store);
+            expect(file["pos.order"].map((o) => o.uuid)).toEqual([order.uuid]);
+            expect(file["pos.order.line"].length).toBe(2);
+            expect(file["pos.payment"].length).toBe(1);
+        });
+
+        test("an empty paid order does not block the reload", async () => {
+            const store = await setupPosEnv();
+            const order = store.addNewOrder();
+            order.state = "paid";
+            patchWithCleanup(store.data, {
+                async resetIndexedDB() {
+                    expect.step("resetIndexedDB");
+                    throw new Error("stop before leaving the page");
+                },
+            });
+
+            await expect(store.reloadData()).rejects.toThrow("stop before leaving the page");
+            expect.verifySteps(["resetIndexedDB"]);
         });
 
         test("syncs a paid order before wiping local data", async () => {
@@ -1090,5 +1441,23 @@ describe("pos_store.js", () => {
             await expect(store.reloadData()).rejects.toThrow("stop before leaving the page");
             expect.verifySteps(["resetIndexedDB, synced: true"]);
         });
+    });
+
+    test("closingSessionNotification does not reload every device at once", async () => {
+        const store = await setupPosEnv();
+        patch(location, { reload: () => expect.step("reload") });
+
+        await store.closingSessionNotification({
+            device_identifier: "other-device",
+            session_id: store.session.id,
+        });
+        await advanceTime(5000);
+        expect.verifySteps([]);
+        expect(store.session.state).toBe("closed");
+
+        // Closing the dialog by any means, even from code like the screen saver, reloads
+        store.dialog.closeAll();
+        await animationFrame();
+        expect.verifySteps(["reload"]);
     });
 });

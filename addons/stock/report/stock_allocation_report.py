@@ -184,10 +184,6 @@ class StockAllocationReport(models.AbstractModel):
                 'res_model': 'res.partner',
                 'display_name': picking.partner_id.display_name,
             } if picking.partner_id else False
-        # To handle different UoM quantities, all qties will be expressed in product's UoM.
-        reserved_quantity = out_move.quantity
-        if out_move.uom_id != out_move.product_id.uom_id:
-            reserved_quantity = out_move.product_id.uom_id._compute_quantity(reserved_quantity, out_move.uom_id)
         return {
             **out_move.read(['date', 'priority', 'state'])[0],
             'favorite': out_move.priority == '1',
@@ -196,7 +192,8 @@ class StockAllocationReport(models.AbstractModel):
             'move_orig_ids': out_move.move_orig_ids.ids,
             'partner': partner_info,
             'picking': picking_info,
-            'reserved_quantity': reserved_quantity,
+            # To handle different UoM quantities, all qties will be expressed in product's UoM.
+            'reserved_quantity': out_move.quantity_product_uom,
             'quantity': out_move.product_qty,
             'source': source_info,
             'uom': out_move.product_id.uom_id.read(['display_name', 'factor'])[0],
@@ -349,16 +346,14 @@ class StockAllocationReport(models.AbstractModel):
         out_moves_to_merge = self.env['stock.move']
         out_moves_to_return = self.env['stock.move']
         outs_to_process = out_moves
-        freed_quantity = 0
         for src_move in src_moves:
             for out_move in outs_to_process:
                 if src_move not in out_move.move_orig_ids:
                     continue
-                freed_qty = out_move.product_uom_qty
-                freed_quantity += freed_qty
                 self._unallocate_moves(src_move, out_move)
                 out_moves_to_merge |= out_move
                 freed_src_moves += src_move
+        freed_quantity = sum(out_moves_to_merge.mapped('product_qty'))
 
         # Try to merge only free source moves.
         moves_to_merge = src_moves.filtered(lambda mv: not mv.move_dest_ids)

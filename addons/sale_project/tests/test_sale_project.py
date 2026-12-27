@@ -2244,3 +2244,78 @@ class TestSaleProject(TestSaleProjectCommon):
             'product_uom_qty': 1,
         })
         self.assertFalse(sale_order.project_required, "Project should not be required on SO if product in orderline already has project")
+
+    def test_project_and_task_linked_to_draft_sol(self):
+        """
+        This test purpose is to ensure that the user is able to link a So/sol in draft state to projects and tasks.
+        """
+        sale_order = self.env['sale.order'].create({
+            'partner_id': self.partner.id,
+            'partner_invoice_id': self.partner.id,
+            'partner_shipping_id': self.partner.id,
+        })
+        so_line_order_no_task = self.env['sale.order.line'].create({
+            'product_id': self.product_order_service1.id,
+            'product_uom_qty': 10,
+            'order_id': sale_order.id,
+        })
+        task = self.env['project.task'].create({
+            'name': 'Task',
+            'project_id': self.project_global.id,
+            'sale_line_id': so_line_order_no_task.id,
+        })
+        self.assertEqual(task.sale_line_id, so_line_order_no_task)
+        self.project_global.sale_line_id = so_line_order_no_task.id
+        self.assertEqual(self.project_global.sale_line_id, so_line_order_no_task)
+
+    def test_sale_order_amount_total_linked_so_batch(self):
+        """ Test that sale_order_amount_total is computed correctly in batch
+            for projects with linked SOs whose lines have no project_id.
+        """
+        project_2 = self.env['project.project'].create({
+            'name': 'Project Test',
+            'account_id': self.analytic_account.id,
+            'allow_billable': True,
+        })
+        sale_order = self.env['sale.order'].create({
+            'partner_id': self.partner.id,
+            'project_id': self.project_global.id,
+            'order_line': [
+                Command.create({
+                    'product_id': self.product_order_service1.id,
+                    'product_uom_qty': 2,
+                    'price_unit': 50.0,
+                }),
+                Command.create({
+                    'product_id': self.product_order_service2.id,
+                    'product_uom_qty': 1,
+                    'price_unit': 40.0,
+                    'project_id': project_2.id,
+                }),
+            ],
+        })
+        sale_order.action_confirm()
+
+        # Batch compute (len > 1)
+        projects = self.project_global | project_2
+
+        self.assertEqual(
+            projects.mapped('sale_order_amount_total'),
+            [sale_order.amount_total, sale_order.amount_total],
+            "Both projects must include the SO total as each is linked to at least one order line.",
+        )
+
+    def test_create_milestone_from_so_milestone_action_form_view(self):
+        self.product_service_delivered_milestone.service_tracking = 'project_only'
+        so = self.env['sale.order'].create({
+            'partner_id': self.partner.id,
+            'order_line': [Command.create({'product_id': self.product_service_delivered_milestone.id})],
+        })
+        so.action_confirm()
+        action = so.action_view_milestone()
+        self.assertIn((False, 'form'), action['views'], "The milestone action should have a form view to keep its context.")
+
+        milestone_form = Form(self.env['project.milestone'].with_context(action['context']))
+        milestone_form.name = 'Milestone from SO'
+        milestone = milestone_form.save()
+        self.assertEqual(milestone.project_id, so.project_ids)

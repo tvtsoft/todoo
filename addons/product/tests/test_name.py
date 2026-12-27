@@ -107,12 +107,21 @@ class TestName(TransactionCase):
         self.assertIn(product_code.id, res_ids)
         self.assertIn(product_name.id, res_ids)
 
-        product_exact = self.env['product.product'].create({
-            'name': 'Plank', 'default_code': 'OAK',
-        })
-        res = self.env['product.product'].name_search(name='Oak')
-        res_ids = [r[0] for r in res]
-        self.assertEqual(res_ids, [product_exact.id])
+        product_exact, product_underscore, product_percent, product_backslash = self.env['product.product'].create([
+            {'name': 'Plank', 'default_code': 'OAK'},
+            {'name': 'Underscore reference', 'default_code': 'A_1'},
+            {'name': 'Percent reference', 'default_code': 'A%1'},
+            {'name': 'Backslash reference', 'default_code': 'A\\'},
+        ])
+        for name, product in (
+            ('Oak', product_exact),
+            ('A_1', product_underscore),
+            ('A%1', product_percent),
+            ('A\\', product_backslash),
+        ):
+            with self.subTest(name=name):
+                res = self.env['product.product'].name_search(name=name)
+                self.assertEqual([r[0] for r in res], [product.id])
 
     def test_product_product_name_search(self):
         attribute = self.env['product.attribute'].create({
@@ -137,6 +146,28 @@ class TestName(TransactionCase):
             ('display_name', '=', 'HOHO'),
         ])
         self.assertEqual(variant1, product_search)
+
+    def test_custom_attribute_value_name_follows_lang(self):
+        self.env['res.lang']._activate_lang('fr_FR')
+        attribute = self.env['product.attribute'].create({
+            'name': 'Size',
+            'create_variant': 'no_variant',
+            'value_ids': [Command.create({'name': 'Custom', 'is_custom': True})],
+        })
+        attribute.with_context(lang='fr_FR').name = 'Taille'
+        template = self.env['product.template'].create({
+            'name': 'Rug',
+            'attribute_line_ids': [Command.create({
+                'attribute_id': attribute.id,
+                'value_ids': [Command.set(attribute.value_ids.ids)],
+            })],
+        })
+        custom_value = self.env['product.attribute.custom.value'].create({
+            'custom_product_template_attribute_value_id': template.attribute_line_ids.product_template_value_ids.id,
+            'custom_value': '3 x 4 m',
+        })
+        self.assertEqual(custom_value.with_context(lang='fr_FR').display_name, 'Taille: Custom: 3 x 4 m')
+        self.assertEqual(custom_value.with_context(lang='en_US').display_name, 'Size: Custom: 3 x 4 m')
 
     def test_product_product_name_search_favorite_first(self):
         # `is_favorite` was removed from product.product's `_order` for name_search

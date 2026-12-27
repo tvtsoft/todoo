@@ -130,13 +130,13 @@ class TestExpenses(TestExpenseCommon):
             # own_account expense 1 move
             {'balance':  1391.30, 'account_id': self.expense_account.id,    'name': 'expense_employee: Employee PA 2*800 + 15%', 'date': today, 'invoice_date': today},
             {'balance':   208.70, 'account_id': tax_account_id,             'name': '15%',                                       'date': today, 'invoice_date': today},
-            {'balance': -1600.00, 'account_id': default_account_payable_id, 'name': False,                                       'date': today, 'invoice_date': today},
+            {'balance': -1600.00, 'account_id': default_account_payable_id, 'name': 'Employee PA 2*800 + 15%',                   'date': today, 'invoice_date': today},
 
             # own_account expense 2 move
             {'balance':   123.08, 'account_id': product_b_account_id,       'name': 'expense_employee: Employee PB 160 + 2*15%', 'date': today, 'invoice_date': today},
             {'balance':    18.46, 'account_id': tax_account_id,             'name': '15%',                                       'date': today, 'invoice_date': today},
             {'balance':    18.46, 'account_id': tax_account_id,             'name': '15% (copy)',                                'date': today, 'invoice_date': today},
-            {'balance':  -160.00, 'account_id': default_account_payable_id, 'name': False,                                       'date': today, 'invoice_date': today},
+            {'balance':  -160.00, 'account_id': default_account_payable_id, 'name': 'Employee PB 160 + 2*15%',                   'date': today, 'invoice_date': today},
 
             # company_account expense 1 move
             {'balance':   869.57, 'account_id': product_c_account_id,       'name': 'expense_employee: Company PC 1000 + 15%',   'date': date(2021, 10, 12), 'invoice_date': False},
@@ -198,7 +198,7 @@ class TestExpenses(TestExpenseCommon):
         # Unlinking moves
         (payment_1 | payment_2).action_draft()
         (payment_1 | payment_2).move_id.line_ids.remove_move_reconcile()
-        self.assertEqual(first_expense_by_employee.state, 'posted')
+        self.assertEqual(first_expense_by_employee.state, 'approved')
         expenses_by_employee.account_move_id.button_draft()
         expenses_by_employee.account_move_id.unlink()
         self.assertFalse(expenses_by_employee.account_move_id)
@@ -216,6 +216,24 @@ class TestExpenses(TestExpenseCommon):
         first_expense_by_employee.unlink()
         # Only possible if no expense linked to the account
         self.analytic_account_1.unlink()
+
+    def test_expense_no_cost_product_zero_quantity(self):
+        """ A zero quantity on a product without cost must not zero the receipt line """
+        expense = self.create_expenses({
+            'product_id': self.product_c.id,
+            'quantity': 0,
+            'total_amount_currency': 100.0,
+            'tax_ids': [Command.clear()],
+        })
+        self.assertEqual(expense.price_unit, 100.0)
+
+        expense.action_submit()
+        expense.action_approve()
+        self.post_expenses(expense)
+        self.assertRecordValues(expense.account_move_id.invoice_line_ids, [
+            {'quantity': 1.0, 'price_unit': 100.0, 'price_total': 100.0},
+        ])
+        self.assertEqual(expense.account_move_id.amount_total, 100.0)
 
     def test_expense_split_flow(self):
         """ Check Split Expense flow. """
@@ -401,6 +419,26 @@ class TestExpenses(TestExpenseCommon):
             {'amount': 1000.00, 'payment_type': 'outbound', 'currency_id': foreign_currency_2.id},
         ])
 
+    def test_expense_multi_currencies_remove_taxes(self):
+        """
+        Check that removing the taxes of a saved expense in foreign currency keeps its total in company currency.
+        """
+        expense = self.create_expenses({
+            'currency_id': self.other_currency.id,  # rate is 1:2
+            'total_amount_currency': 1000.00,
+            'date': self.frozen_today,
+            'tax_ids': [Command.set(self.tax_purchase_a.ids)],
+        })
+        self.assertRecordValues(expense, [
+            {'total_amount': 500.00, 'total_amount_currency': 1000.00, 'currency_rate': 0.50},
+        ])
+
+        with Form(expense) as expense_form:
+            expense_form.tax_ids.clear()
+        self.assertRecordValues(expense, [
+            {'total_amount': 500.00, 'total_amount_currency': 1000.00, 'currency_rate': 0.50, 'tax_amount': 0.00},
+        ])
+
     #############################################
     #  Test Corner Cases
     #############################################
@@ -573,6 +611,26 @@ class TestExpenses(TestExpenseCommon):
 
         self.assertEqual(len(expense.account_move_id.attachment_ids), 2)
 
+    def test_main_attachment_in_move_from_company_expense(self):
+        """ Checks that the journal entry of an expense paid by company has the receipt as main attachment """
+        expense_sheet = self.create_expenses({
+            'name': 'Company expense',
+            'payment_mode': 'company_account',
+        })
+        self.env['ir.attachment'].create({
+            'name': 'receipt.txt',
+            'raw': b'test',
+            'res_model': 'hr.expense',
+            'res_id': expense_sheet.id,
+        })
+
+        expense_sheet.action_submit()
+        expense_sheet._do_approve()
+
+        move = expense_sheet.account_move_id
+        self.assertEqual(len(move.attachment_ids), 1)
+        self.assertEqual(move.message_main_attachment_id, move.attachment_ids)
+
     def test_expense_payment_method(self):
         default_payment_method_line = self.company_data['default_journal_bank'].outbound_payment_method_line_ids[0]
         check_method = self.env['account.payment.method'].sudo().create({
@@ -676,6 +734,54 @@ class TestExpenses(TestExpenseCommon):
         # CASE 7: ALLOWS Setting the amounts to 0 while resetting the expense to draft
         expense.write({'total_amount_currency': 0.0, 'total_amount': 0.0, 'state': 'draft'})
 
+    def test_expense_currency_rate_revert_without_saving(self):
+        """
+        Checks that the currency rate is not computed from an outdated company currency total when the foreign amount
+        or the currency is changed back to its saved value before saving
+        """
+        foreign_currency_1 = self.other_currency  # rate is 1:2
+        foreign_currency_2 = self.setup_other_currency('GBP', rounding=0.01, rates=([('2016-01-01', 1 / 1.52)]))
+        expense, overridden_expense = self.env['hr.expense'].create([{
+            'name': name,
+            'employee_id': self.expense_employee.id,
+            'product_id': self.product_c.id,
+            'total_amount_currency': 1000.00,
+            'date': self.frozen_today,
+            'currency_id': foreign_currency_2.id,
+            'tax_ids': [Command.clear()],
+        } for name in ('Default rate', 'Overridden rate')])
+        overridden_expense.total_amount = 3000.00
+        self.assertRecordValues(expense | overridden_expense, [
+            {'currency_rate': 1.52, 'total_amount': 1520.00},
+            {'currency_rate': 3.00, 'total_amount': 3000.00},
+        ])
+
+        with Form(expense) as expense_form:
+            expense_form.total_amount_currency = 900.00
+            self.assertEqual(expense_form.total_amount, 1368.00)
+            expense_form.total_amount_currency = 1000.00
+            self.assertEqual(expense_form.currency_rate, 1.52)
+            self.assertEqual(expense_form.total_amount, 1520.00)
+
+            expense_form.currency_id = foreign_currency_1
+            self.assertEqual(expense_form.total_amount, 500.00)
+            expense_form.currency_id = foreign_currency_2
+            self.assertEqual(expense_form.currency_rate, 1.52)
+            self.assertEqual(expense_form.total_amount, 1520.00)
+
+        # Going back to the saved values keeps the saved overridden rate
+        with Form(overridden_expense) as expense_form:
+            expense_form.total_amount_currency = 900.00
+            self.assertEqual(expense_form.total_amount, 1368.00)
+            expense_form.total_amount_currency = 1000.00
+            self.assertEqual(expense_form.currency_rate, 3.00)
+            self.assertEqual(expense_form.total_amount, 3000.00)
+
+        self.assertRecordValues(expense | overridden_expense, [
+            {'currency_rate': 1.52, 'total_amount_currency': 1000.00, 'total_amount': 1520.00},
+            {'currency_rate': 3.00, 'total_amount_currency': 1000.00, 'total_amount': 3000.00},
+        ])
+
     def test_foreign_currencies_total(self):
         """ Check that the dashboard computes amount properly in company currency """
         self.create_expenses([{
@@ -710,15 +816,15 @@ class TestExpenses(TestExpenseCommon):
         expense.action_approve()
         self.post_expenses(expense)
 
-        self.assertEqual(expense.state, 'posted')
+        self.assertEqual(expense.state, 'approved')
         expense_data = self.env['hr.expense'].with_user(self.expense_user_employee).get_expense_dashboard()
-        self.assertEqual(expense_data['approved']['amount'], 1000.00)
+        self.assertEqual(expense_data['to_pay']['amount'], 1000.00)
 
         self.get_new_payment(expense, 1000.00)
 
         self.assertIn(expense.state, ('in_payment', 'paid'))
         expense_data = self.env['hr.expense'].with_user(self.expense_user_employee).get_expense_dashboard()
-        self.assertEqual(expense_data['approved']['amount'], 0.00)
+        self.assertEqual(expense_data['to_pay']['amount'], 0.00)
 
     def test_update_expense_price_on_product_standard_price(self):
         """
@@ -758,7 +864,7 @@ class TestExpenses(TestExpenseCommon):
             {'name':    'test update', 'price_unit': 1000.0, 'quantity': 1, 'total_amount': 1000.0},  # quantity & price_unit only are updated
         ])
 
-        expenses.action_submit()  # This expense should not be updated any more
+        expense_update.action_submit()  # This expense should not be updated any more
         product.standard_price = 300.0
         self.assertRecordValues(expenses.sorted('name'), [
             {'name': 'test no update', 'price_unit':  100.0, 'quantity': 1, 'total_amount':  100.0},
@@ -1127,13 +1233,42 @@ class TestExpenses(TestExpenseCommon):
             ]
         )
 
-    def test_expense_paid_by_company_with_linked_bill(self):
-        """ Test that linking a bill uses the payable account and reconciles automatically """
+    def test_expense_paid_by_company_with_bill_sent_separately(self):
+        """ Test that an expense whose bill is sent separately uses the vendor payable account, so it can be matched with the bill later """
         other_payable_account = self.company_data['default_account_payable'].copy()
         partner = self.env['res.partner'].create({
             'name': 'test partner',
             'property_account_payable_id': other_payable_account.id,
         })
+
+        # 1. Create an expense whose bill is sent separately, the vendor isn't known yet
+        expense = self.create_expenses({
+            'name': 'Expense with a bill sent separately',
+            'payment_mode': 'company_account',
+            'total_amount_currency': 100.0,
+            'has_existing_bill': True,
+        })
+        self.assertEqual(expense.account_id, expense.company_id.payable_account_id, "Without vendor, the expense account should be the default payable account")
+        expense.action_submit()
+
+        # 2. Set the vendor, the expense can then be approved without waiting for the bill
+        expense.vendor_id = partner
+        self.assertEqual(expense.account_id, other_payable_account, "The expense account should be the vendor payable account")
+        expense.action_approve()
+        self.assertEqual(expense.state, 'paid')
+
+        payment_entry = expense.account_move_id
+        outstanding_payment_account = self.env['account.account'].with_company(self.env.company).search([('name', '=', 'Outstanding Payments')], limit=1)
+        self.assertEqual(
+            set(payment_entry.line_ids.account_id.ids),
+            {other_payable_account.id, outstanding_payment_account.id},
+            "The accounts on the payment entry should be the vendor payable account and the outstanding payment account"
+        )
+        self.assertRecordValues(payment_entry, [{'partner_id': partner.id}])
+        self.assertRecordValues(payment_entry.line_ids, [{'partner_id': partner.id}] * 2)
+        payment_entry.action_post()
+
+        # 3. The bill received afterwards is matched with the payment from its outstanding debits
         bill = self.env['account.move'].create({
             'move_type': 'in_invoice',
             'partner_id': partner.id,
@@ -1142,40 +1277,64 @@ class TestExpenses(TestExpenseCommon):
                 Command.create({
                     'name': 'test bill line',
                     'price_unit': 100.0,
+                    'tax_ids': [],
                 })
             ]
         })
         bill.action_post()
+        payable_move_line = payment_entry.line_ids.filtered(lambda l: l.account_id == other_payable_account)
+        bill.js_assign_outstanding_line(payable_move_line.id)
+        self.assertTrue(bill.payment_state in ('in_payment', 'paid'), "The bill should be marked as paid/in_payment")
+        self.assertTrue(payable_move_line.reconciled, "The payment entry should be reconciled with the bill")
 
-        # 2. Create Expense with existing bill flag but let existing_bill_id empty
+    def test_expense_paid_by_company_with_bill_sent_separately_without_vendor(self):
+        """ Test that an expense whose bill is sent separately can be approved without a vendor, its entry then uses
+        the default payable account and has to be matched manually with the bill, which can't suggest it
+        """
+        # 1. Create and approve an expense whose bill is sent separately, without ever knowing the vendor
         expense = self.create_expenses({
-            'name': 'Expense matched to bill',
+            'name': 'Expense with a bill sent separately',
             'payment_mode': 'company_account',
             'total_amount_currency': 100.0,
             'has_existing_bill': True,
         })
+        default_payable_account = expense.company_id.payable_account_id
+        self.assertEqual(expense.account_id, default_payable_account, "Without vendor, the expense account should be the default payable account")
         expense.action_submit()
-        # shouldn't be able to approve without existing_bill_id
-        with self.assertRaisesRegex(UserError, "The existing bill must be set."):
-            expense.action_approve()
-        self.assertEqual(expense.state, 'submitted')
-
-        # 3. Link bill to the expense
-        expense.action_reset()
-        expense.existing_bill_id = bill.id
-        self.assertEqual(expense.account_id, other_payable_account, "The expense account should be the bill's payable account")
-
         expense.action_approve()
+        self.assertEqual(expense.state, 'paid')
 
         payment_entry = expense.account_move_id
         outstanding_payment_account = self.env['account.account'].with_company(self.env.company).search([('name', '=', 'Outstanding Payments')], limit=1)
         self.assertEqual(
             set(payment_entry.line_ids.account_id.ids),
-            {other_payable_account.id, outstanding_payment_account.id},
-            "The accounts on the payment entry should be the bill's payable account and the outstanding payment account"
+            {default_payable_account.id, outstanding_payment_account.id},
+            "The accounts on the payment entry should be the default payable account and the outstanding payment account"
         )
+        self.assertRecordValues(payment_entry, [{'partner_id': False}])
+        self.assertRecordValues(payment_entry.line_ids, [{'partner_id': False}] * 2)
+        payment_entry.action_post()
 
-        payable_move_line = payment_entry.line_ids.filtered(lambda l: l.account_id == other_payable_account)
+        # 2. The bill received afterward can't suggest the payment as it has no partner, so they are matched manually
+        partner = self.env['res.partner'].create({'name': 'test partner'})
+        bill = self.env['account.move'].create({
+            'move_type': 'in_invoice',
+            'partner_id': partner.id,
+            'invoice_date': '2026-01-01',
+            'invoice_line_ids': [
+                Command.create({
+                    'name': 'test bill line',
+                    'price_unit': 100.0,
+                    'tax_ids': [],
+                })
+            ]
+        })
+        bill.action_post()
+        self.assertFalse(bill.invoice_has_outstanding)
+
+        payable_move_line = payment_entry.line_ids.filtered(lambda l: l.account_id == default_payable_account)
+        bill_payable_line = bill.line_ids.filtered(lambda l: l.account_id == default_payable_account)
+        (payable_move_line + bill_payable_line).reconcile()
         self.assertTrue(bill.payment_state in ('in_payment', 'paid'), "The bill should be marked as paid/in_payment")
         self.assertTrue(payable_move_line.reconciled, "The payment entry should be reconciled with the bill")
 
@@ -1193,11 +1352,40 @@ class TestExpenses(TestExpenseCommon):
         self.assertFalse(expense.exists())
         self.assertFalse(attachment.exists())
 
+    def test_expense_paid_by_employee_with_linked_bill_other_company(self):
+        """ The payment entry of an expense paid by the employee whose bill is sent separately must use a bank journal
+        of the expense company, not of the current company
+        """
+        other_company = self.company_data_2['company']
+        other_company_employee = self.env['hr.employee'].sudo().create({
+            'name': 'other_company_employee',
+            'user_id': self.expense_user_employee.id,
+            'company_id': other_company.id,
+        })
+        vendor = self.env['res.partner'].create({'name': 'test partner'})
+        expense = self.create_expenses({
+            'name': 'Expense matched to bill',
+            'employee_id': other_company_employee.id,
+            'company_id': other_company.id,
+            'payment_mode': 'own_account',
+            'total_amount_currency': 100.0,
+            'has_existing_bill': True,
+            'vendor_id': vendor.id,
+        })
+
+        # The current company is the main one, the expense is approved at submission as the employee has no approver
+        expense.with_context(allowed_company_ids=(self.company_data['company'] + other_company).ids).action_submit()
+        self.assertEqual(expense.state, 'approved')
+        self.assertRecordValues(expense.account_move_id, [{
+            'company_id': other_company.id,
+            'journal_id': self.company_data_2['default_journal_bank'].id,
+        }])
+
     def test_expense_paid_by_employee_with_linked_bill(self):
         """
-        Test the flow of an expense paid by the employee with an existing bill
+        Test the flow of an expense paid by the employee with a bill sent separately
 
-        existing bill (BILL), already created:
+        bill sent separately (BILL):
         account | debit | credit | partner
         ----------------------------------
         product | 75    | 0      |
@@ -1224,8 +1412,8 @@ class TestExpenses(TestExpenseCommon):
         bank        | 0     | 100    |
 
         RECONCILED (02):
-        Reconciliation between the existing bill and the debt transfer entry. Mark the bill as paid
-        and transfer the debt from the vendor to the employee
+        Done by the user once the bill is received, between the bill and the debt transfer entry.
+        Mark the bill as paid and transfer the debt from the vendor to the employee
 
         RECONCILED (01):
         Reconciliation between the payment move and the debt transfer entry. Transfer the debt to the employee
@@ -1257,8 +1445,7 @@ class TestExpenses(TestExpenseCommon):
             'payment_mode': 'own_account',
             'total_amount_currency': 100.0,
             'has_existing_bill': True,
-            'existing_bill_id': bill.id,
-            'vendor_id': bill.partner_id.id,
+            'vendor_id': partner.id,
         })
 
         # post expense
@@ -1275,10 +1462,9 @@ class TestExpenses(TestExpenseCommon):
         )
         self.assertEqual(expense.state, self.env['account.move']._get_invoice_in_payment_state())
 
-        # check the bill is paid and reconciled with the payment move
+        # check the payment entry is reconciled with the debt transfer entry
         payable_move_line = payment_entry.line_ids.filtered(lambda l: l.account_id == other_payable_account)
-        self.assertEqual(bill.payment_state, 'paid', "The bill should be marked as paid")
-        self.assertTrue(payable_move_line.reconciled, "The payment entry should be reconciled with the bill")
+        self.assertTrue(payable_move_line.reconciled, "The payment entry should be reconciled with the debt transfer entry")
 
         # check amounts and partners on debt transfer move
         debt_transfer_move = payable_move_line.reconciled_lines_excluding_exchange_diff_ids.move_id
@@ -1287,6 +1473,12 @@ class TestExpenses(TestExpenseCommon):
             {'debit': 100.0, 'credit': 0.0, 'partner_id': partner.id, 'account_id': other_payable_account.id},
             {'debit': 0.0, 'credit': 100.0, 'partner_id': employee_partner.id, 'account_id': other_payable_account.id},
         ])
+
+        # the bill is matched with the vendor side of the debt transfer entry
+        self.assertEqual(bill.payment_state, 'not_paid')
+        vendor_line = debt_transfer_move.line_ids.filtered(lambda l: l.partner_id == partner)
+        bill.js_assign_outstanding_line(vendor_line.id)
+        self.assertEqual(bill.payment_state, 'paid', "The bill should be marked as paid")
 
         # create a bank statement line and reconcile it with the payment move -> expense should be marked as paid
         payment_entry.origin_payment_id.action_post()
@@ -1304,6 +1496,105 @@ class TestExpenses(TestExpenseCommon):
         bank_line_to_reconcile.account_id = payment_line_to_reconcile.account_id
         (bank_line_to_reconcile + payment_line_to_reconcile).reconcile()
         self.assertEqual(expense.state, 'paid')
+
+    def test_expense_paid_by_employee_with_linked_bill_reset_and_refuse(self):
+        """ Resetting or refusing an approved expense paid by the employee whose bill is sent separately must reverse its
+        debt transfer entry, else the vendor and the employee keep an open balance and approving it again doubles it
+        """
+        vendor = self.env['res.partner'].create({'name': 'test partner'})
+        employee_partner = self.expense_employee.user_id.partner_id
+        expense_to_reset, expense_to_refuse = [self.create_expenses({
+            'name': name,
+            'payment_mode': 'own_account',
+            'total_amount_currency': amount,
+            'has_existing_bill': True,
+            'vendor_id': vendor.id,
+        }) for name, amount in (('Expense to reset', 100.0), ('Expense to refuse', 200.0))]
+        expenses = expense_to_reset + expense_to_refuse
+        expenses.action_submit()
+        # The approver is not an accountant
+        expenses.with_user(self.expense_user_manager).action_approve()
+        self.assertRecordValues(expenses, [{'state': 'approved'}] * 2)
+        payment_moves = expenses.account_move_id
+        debt_transfer_moves = payment_moves.line_ids.reconciled_lines_excluding_exchange_diff_ids.move_id - payment_moves
+        self.assertEqual(len(debt_transfer_moves), 2)
+
+        expense_to_reset.with_user(self.expense_user_manager).action_reset()
+        expense_to_refuse.with_user(self.expense_user_manager)._do_refuse('Wrong expense')
+        self.assertRecordValues(expenses, [{'state': 'draft'}, {'state': 'refused'}])
+        self.assertFalse(payment_moves.exists(), "The draft payment entries should be deleted")
+        self.assertEqual(
+            debt_transfer_moves.reversal_move_ids.reversed_entry_id, debt_transfer_moves,
+            "The posted debt transfer entries should be reversed",
+        )
+
+        def get_payable_balance_and_residual(partner):
+            lines = self.env['account.move.line'].search([
+                ('partner_id', '=', partner.id),
+                ('account_id.account_type', '=', 'liability_payable'),
+                ('parent_state', '=', 'posted'),
+            ])
+            return sum(lines.mapped('balance')), sum(lines.mapped('amount_residual'))
+
+        self.assertEqual(get_payable_balance_and_residual(vendor), (0.0, 0.0), "The vendor should have no outstanding debit left")
+        self.assertEqual(get_payable_balance_and_residual(employee_partner), (0.0, 0.0), "Nothing should be owed to the employee anymore")
+
+        # Approving the expense again only transfers its debt once
+        expense_to_reset.action_submit()
+        expense_to_reset.with_user(self.expense_user_manager).action_approve()
+        self.assertEqual(get_payable_balance_and_residual(vendor), (100.0, 100.0), "The vendor debit waits for the bill")
+        self.assertEqual(
+            get_payable_balance_and_residual(employee_partner), (-100.0, 0.0),
+            "The debt towards the employee is already matched with the draft payment entry",
+        )
+
+        self.post_expenses(expense_to_reset)
+        self.assertEqual(get_payable_balance_and_residual(employee_partner), (0.0, 0.0), "The payment settles the debt towards the employee")
+
+    def test_expense_paid_by_employee_with_linked_bill_reimbursement_partner(self):
+        """
+        The reimbursement of an expense paid by the employee with a bill sent separately
+        must go to the employee's work contact and bank account, as for any other expense
+        paid by the employee, even when the employee has no user.
+        """
+        vendor = self.env['res.partner'].create({'name': 'test vendor'})
+        employee = self.env['hr.employee'].sudo().create({
+            'name': 'Employee without user',
+            'expense_manager_id': self.expense_user_manager.id,
+        })
+        bank_account = self.env['res.partner.bank'].sudo().create({
+            'account_number': 'BE15001559627230',
+            'partner_id': employee.work_contact_id.id,
+            'allow_out_payment': True,
+        })
+        employee.bank_account_ids = [Command.link(bank_account.id)]
+        self.assertFalse(employee.user_id)
+
+        expense = self.create_expenses({
+            'name': 'Expense with a bill sent separately',
+            'employee_id': employee.id,
+            'payment_mode': 'own_account',
+            'total_amount_currency': 100.0,
+            'has_existing_bill': True,
+            'vendor_id': vendor.id,
+        })
+        expense.action_submit()
+        expense.action_approve()
+        self.post_expenses(expense)
+
+        payment_entry = expense.account_move_id
+        payment = payment_entry.origin_payment_id
+        self.assertRecordValues(payment, [{
+            'partner_id': employee.work_contact_id.id,
+            'partner_bank_id': bank_account.id,
+        }])
+        payable_line = payment_entry.line_ids.filtered(lambda l: l.account_type == 'liability_payable')
+        self.assertTrue(payable_line.reconciled, "The payment entry should be reconciled with the debt transfer entry")
+        debt_transfer_move = payable_line.reconciled_lines_excluding_exchange_diff_ids.move_id
+        self.assertRecordValues(debt_transfer_move.line_ids.sorted('balance'), [
+            {'partner_id': employee.work_contact_id.id, 'balance': -100.0},
+            {'partner_id': vendor.id, 'balance': 100.0},
+        ])
 
     def test_expense_team_approver_refuse_mixed_selection(self):
         """
@@ -1344,3 +1635,45 @@ class TestExpenses(TestExpenseCommon):
 
         action = subordinate_expense_as_approver.action_refuse()
         self.assertEqual(action['res_model'], 'hr.expense.refuse.wizard')
+
+    def test_expense_split_preserves_manager_and_department(self):
+        """ Test that when an expense is split, the resulting expenses inherit the manager and department of the original expense."""
+
+        department = self.env['hr.department'].sudo().create({'name': 'R&D Department'})
+        custom_manager = self.expense_user_manager_2
+
+        expense = self.create_expenses({'total_amount_currency': 100.0})
+        expense.write({
+            'department_id': department.id,
+            'manager_id': custom_manager.id,
+            'state': 'approved',
+        })
+
+        if 'approval_state' in expense:
+            expense.write({'approval_state': 'approved'})
+
+        self.assertNotEqual(expense.state, 'draft', "La dépense ne doit plus être en draft.")
+
+        line_vals = {
+            'expense_id': expense.id,
+            'product_id': self.product_c.id,
+            'employee_id': self.expense_employee.id,
+        }
+        if 'approval_state' in self.env['hr.expense.split']._fields:
+            line_vals['approval_state'] = 'approved'
+
+        wizard = self.env['hr.expense.split.wizard'].with_context(active_ids=expense.ids, active_model='hr.expense').create({
+            'expense_id': expense.id,
+            'expense_split_line_ids': [
+                Command.create(dict(line_vals, name='Split 1', total_amount_currency=40.0)),
+                Command.create(dict(line_vals, name='Split 2', total_amount_currency=60.0)),
+            ]
+        })
+
+        wizard.action_split_expense()
+        split_expenses = self.env['hr.expense'].search([('employee_id', '=', self.expense_employee.id)])
+
+        self.assertTrue(len(split_expenses) >= 2)
+        for split_expense in split_expenses:
+            self.assertEqual(split_expense.department_id, department)
+            self.assertEqual(split_expense.manager_id, custom_manager)

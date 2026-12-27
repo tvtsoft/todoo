@@ -1,6 +1,7 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
 import base64
+import binascii
 import io
 import logging
 import zipfile
@@ -67,6 +68,9 @@ class AttachmentController(ThreadController):
     def mail_attachment_upload(self, ufile, thread_id, thread_model, is_pending=False, **kwargs):
         thread = self._get_thread_with_access_for_post(thread_model, thread_id, **kwargs)
         if not thread:
+            raise NotFound()
+        user, guest = request.env["res.users"]._get_current_persona()
+        if thread_model == "discuss.channel" and not user and not guest:
             raise NotFound()
         vals = {
             "name": ufile.filename,
@@ -141,7 +145,7 @@ class AttachmentController(ThreadController):
                 )
                 or attachment.has_access("read")
                 or any(
-                    self._get_message_with_access(message.id)
+                    message.sudo(False).has_access("read")
                     for message in messages
                     if attachment in message.attachment_ids
                 ),
@@ -170,7 +174,8 @@ class AttachmentController(ThreadController):
                                 exc_info=True,
                             )
 
-            raise NotFound()
+                raise NotFound()
+            raise AccessError(self.env._("You are not allowed to delete this attachment."))
         attachments_by_message = {message: attachments & message.attachment_ids for message in messages}
         posted = attachments & messages.attachment_ids
         orphans = attachments - posted
@@ -195,6 +200,7 @@ class AttachmentController(ThreadController):
         """
         ids_list = list(map(int, file_ids.split(',')))
         attachments = request.env['ir.attachment'].browse(ids_list)
+        attachments.check_access('read')
         return self._make_zip(zip_name, attachments)
 
     @http.route(
@@ -235,8 +241,11 @@ class AttachmentController(ThreadController):
         if attachment_sudo.mimetype != "application/pdf" and not attachment_sudo.mimetype.startswith('video/'):
             raise UserError(request.env._("Only PDF and videos files can have thumbnail."))
         if thumbnail:
-            thumbnail = BinaryBytes(base64.b64decode(thumbnail))
-        else:
+            try:
+                thumbnail = BinaryBytes(base64.b64decode(thumbnail, validate=True))
+            except binascii.Error:
+                thumbnail = None
+        if not thumbnail:
             with file_open("web/static/img/mimetypes/unknown.svg", "rb") as f:
                 thumbnail = BinaryBytes(f.read())
         attachment_sudo.thumbnail = thumbnail

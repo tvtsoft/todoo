@@ -1588,6 +1588,7 @@ class ChromeBrowser:
         self._logger = test_case._logger
         self.test_case = test_case
         self.success_signal = success_signal
+        self.headless = headless
         if websocket is None:
             self._logger.warning("websocket-client module is not installed")
             raise unittest.SkipTest("websocket-client module is not installed")
@@ -1690,7 +1691,10 @@ class ChromeBrowser:
             self._result.cancel()
 
             self._logger.info("Closing chrome headless with pid %s", self.chrome.pid)
-            self._websocket_request('Browser.close')
+            try:
+                self._websocket_request("Browser.close")
+            except CancelledError:
+                self._logger.info("Chrome closed the devtools connection without answering")
         except ChromeBrowserException as e:
             _logger.runbot("WS error during browser shutdown: %s", e)
             self.chrome_log_level = logging.RUNBOT
@@ -1845,22 +1849,23 @@ class ChromeBrowser:
         try:
             yield proc, devtools_port
         finally:
-            self._logger.info("Terminating chrome headless with pid %s", proc.pid)
-            main = psutil.Process(proc.pid)
-            procs = [main] + main.children(recursive=True)
-            proc.terminate()
-            _, alive = psutil.wait_procs(procs, 5)
-            if alive:  # can't early exit, it suppresses the finally'd exception if any
-                self._logger.warning(
-                    "Killing chrome descendants-or-self of %s: %d remaining%s",
-                    proc.pid,
-                    len(alive),
-                    "".join(f"\n- {p.name()} ({p.status()})" for p in alive),
-                )
-                for p in alive:
-                    p.kill()
-                psutil.wait_procs(alive, 1)
-                self.chrome_log_level = logging.RUNBOT
+            if proc.poll() is None:
+                self._logger.info("Terminating chrome headless with pid %s", proc.pid)
+                main = psutil.Process(proc.pid)
+                procs = [main] + main.children(recursive=True)
+                proc.terminate()
+                _, alive = psutil.wait_procs(procs, 5)
+                if alive:  # can't early exit, it suppresses the finally'd exception if any
+                    self._logger.warning(
+                        "Killing chrome descendants-or-self of %s: %d remaining%s",
+                        proc.pid,
+                        len(alive),
+                        "".join(f"\n- {p.name()} ({p.status()})" for p in alive),
+                    )
+                    for p in alive:
+                        p.kill()
+                    psutil.wait_procs(alive, 1)
+                    self.chrome_log_level = logging.RUNBOT
 
     def read_log(self) -> bytes:
         try:
@@ -1954,6 +1959,18 @@ class ChromeBrowser:
 
     def _receive(self, dbname):
         threading.current_thread().dbname = dbname
+        try:
+            self._receive_events()
+        finally:
+            while True:
+                try:
+                    _, f = self._responses.popitem()
+                except KeyError:
+                    break
+                else:
+                    f.cancel()
+
+    def _receive_events(self):
         # So CDT uses a streamed JSON-RPC structure, meaning a request is
         # {id, method, params} and eventually a {id, result | error} should
         # arrive the other way, however for events it uses "notifications"
@@ -1966,21 +1983,18 @@ class ChromeBrowser:
                 self._logger.debug('\n<- %s', msg)
             except websocket.WebSocketTimeoutException:
                 continue
-            except websocket.WebSocketConnectionClosedException as e:
+            except (websocket.WebSocketConnectionClosedException, ConnectionResetError):
                 if not self._result.done():
                     del self.ws
-                    self._result.set_exception(e)
-                    while True:
-                        try:
-                            _, f = self._responses.popitem()
-                        except KeyError:
-                            break
-                        else:
-                            f.cancel()
+                    try:
+                        status = "exit status %s" % self.chrome.wait(5)
+                    except subprocess.TimeoutExpired:
+                        status = "still running"
+                    self._result.set_exception(
+                        ChromeBrowserException("Lost connection to browser: %s" % status),
+                    )
                 return
             except Exception as e:
-                if isinstance(e, ConnectionResetError) and self._result.done():
-                    return
                 # if the socket is still connected something bad happened,
                 # otherwise the client was just shut down
                 if self.ws.connected:
@@ -2066,6 +2080,9 @@ class ChromeBrowser:
         # current version modifies the args in place which could and should
         # probably be improved
         if args:
+            if self.headless and any('objectId' in arg for arg in args):
+                # the inspector keeps them alive: release them, unless watched
+                self._websocket_send('Runtime.discardConsoleEntries')
             arg0, args = str(self._from_remoteobject(args[0])), args[1:]
         else:
             arg0, args = '', []
@@ -2255,10 +2272,16 @@ which leads to stray network requests and inconsistencies."""
         self.error_checker = error_checker
         self._logger.info('Evaluate test code "%s"', code)
         start = time.time()
-        res = self._websocket_request('Runtime.evaluate', params={
-            'expression': code,
-            'awaitPromise': True,
-        }, timeout=timeout)['result']
+        try:
+            res = self._websocket_request('Runtime.evaluate', params={
+                'expression': code,
+                'awaitPromise': True,
+            }, timeout=timeout)['result']
+        except CancelledError:
+            exc = self._result.done() and self._result.exception()
+            if exc:
+                raise exc from None
+            raise
         if res.get('subtype') == 'error':
             raise ChromeBrowserException("Running code returned an error: %s" % res)
 
@@ -2284,7 +2307,7 @@ which leads to stray network requests and inconsistencies."""
 
         if isinstance(err, concurrent.futures.TimeoutError):
             raise ChromeBrowserException('Script timeout exceeded') from err
-        raise ChromeBrowserException("Unknown error") from err
+        raise ChromeBrowserException("Unknown error: %r" % err) from err
 
     def navigate_to(self, url, wait_stop=False):
         self._logger.info('Navigating to: "%s"', url)
@@ -2758,6 +2781,8 @@ class HttpCase(TransactionCase):
 
         while real_time() < end_time:
             time.sleep(0.1)
+            if not get_http_request_threads():
+                break
 
         request_threads = get_http_request_threads()
         for thread in request_threads:
@@ -2767,6 +2792,8 @@ class HttpCase(TransactionCase):
         if request_threads:
             self._logger.info('remaining requests')
             odoo.tools.misc.dumpstacks()
+        else:
+            self._logger.info('All HTTP requests finished')
 
     def logout(self, keep_db=True):
         logout(self.session, keep_db=keep_db)

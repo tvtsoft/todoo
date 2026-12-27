@@ -3,7 +3,7 @@
 import ast
 import csv
 from collections import defaultdict
-from functools import wraps
+from functools import cache, wraps
 from inspect import getmembers
 from copy import deepcopy
 
@@ -133,14 +133,15 @@ class AccountChartTemplate(models.AbstractModel):
         # This function is called many times. Avoid doing a search every time by using the ORM's cache.
         # We assume that the field is always computed for all the modules at once (by this function)
         modules = self.env['ir.module.module'].sudo()
-        modules = (
-            modules.browse(modules._fields['account_templates']._get_cache(self.env))
-            or modules.search([('state', '!=', 'uninstallable')])
+        mappings = (
+            # Read the cached values as mapped() deep-copies the Json value of every module
+            modules._fields['account_templates']._get_cache(self.env).values()
+            or modules.search([('state', '!=', 'uninstallable')]).mapped('account_templates')
         )
 
         return {
             name: template
-            for mapping in modules.mapped('account_templates')
+            for mapping in mappings
             if mapping
             for name, template in mapping.items()
             if get_all or template['visible']
@@ -219,6 +220,8 @@ class AccountChartTemplate(models.AbstractModel):
         chart_template_mapping = self._get_chart_template_mapping()[template_code]
         if not company.country_id:
             company.country_id = chart_template_mapping.get('country_id')
+            # Writing the country calls `install_l10n_modules`, which builds a new registry when it installs modules
+            self = self.env()['account.chart.template']  # noqa: PLW0642
 
         module_name = chart_template_mapping.get('module')
         module = self.env['ir.module.module'].search([('name', '=', module_name), ('state', '=', 'uninstalled')])
@@ -521,6 +524,9 @@ class AccountChartTemplate(models.AbstractModel):
         e.g. the account codes' width must be standardized to the code_digits applied.
         The fiscal country code must be put in place before taxes are generated.
         """
+        if company.parent_id:
+            # Branches follow the fiscal country of their parent, not the one of the template
+            data.get('res.company', {}).get(company.id, {}).pop('account_fiscal_country_id', None)
         if 'account_fiscal_country_id' in data.get('res.company', {}).get(company.id, {}):
             fiscal_country = self.ref(data['res.company'][company.id]['account_fiscal_country_id'])
         else:
@@ -609,6 +615,9 @@ class AccountChartTemplate(models.AbstractModel):
                      of accounts. It is a mapping {model: {xml_id: values}}.
         :type data: dict[str, dict[(str, int), dict]]
         """
+        # Referenced records are not deleted while loading, so their existence is checked once
+        ref = cache(self.ref)
+
         def deref_values(values, model):
             """Replace xml_id references by database ids in all provided values.
 
@@ -624,7 +633,7 @@ class AccountChartTemplate(models.AbstractModel):
                     or (field.type in ('integer', 'many2one_reference') and not value.isdigit())
                 ):
                     try:
-                        values[fname] = self.ref(value).id if value not in ('', 'False', 'None') else False
+                        values[fname] = ref(value).id if value not in ('', 'False', 'None') else False
                     except ValueError:
                         if model._name == 'res.company':
                             # Try a fallback on the company when reloading/loading on a branch
@@ -644,12 +653,12 @@ class AccountChartTemplate(models.AbstractModel):
                         elif command == Command.SET:
                             for subvalue_idx, subvalue in enumerate(last_part):
                                 if isinstance(subvalue, str):
-                                    last_part[subvalue_idx] = self.ref(subvalue).id
+                                    last_part[subvalue_idx] = ref(subvalue).id
                         elif command == Command.LINK and isinstance(_id, str):
-                            value[i] = Command.link(self.ref(_id).id)
+                            value[i] = Command.link(ref(_id).id)
                 elif field.type in ('one2many', 'many2many') and isinstance(value, str):
                     values[fname] = [Command.set([
-                        self.ref(v).id
+                        ref(v).id
                         for v in value.split(',')
                         if v
                     ])]
@@ -735,8 +744,10 @@ class AccountChartTemplate(models.AbstractModel):
                     if '@' in key or key == '__translation_module__':
                         del record_vals[key]
 
-                # Manage ids given as database id or xml_id
-                if isinstance(xml_id, str) and (record := self.ref(xml_id, raise_if_not_found=False)):
+                # _load_records matches own xml_ids, only a branch can fall back to its root's
+                if isinstance(xml_id, str) and self.env.company.parent_id and (
+                    record := self.ref(xml_id, raise_if_not_found=False)
+                ):
                     xml_id = record.id
 
                 if isinstance(xml_id, int):
@@ -1094,7 +1105,7 @@ class AccountChartTemplate(models.AbstractModel):
                             reconcilable=True,
                         ).id
 
-                    elif account_ids := [rep_line['account_id'] for _command, _id, rep_line in tax_template.get('repartition_line_ids', []) if rep_line.get('account_id')]:
+                    elif (account_ids := [rep_line['account_id'] for _command, _id, rep_line in tax_template.get('repartition_line_ids', []) if rep_line.get('account_id')]) and existing_accounts.get(account_ids[0]):
                         local_account = self.env['account.account'].browse(existing_accounts[account_ids[0]])
                         existing_accounts[account_xml_id] = self._create_foreign_account(company, local_account, _("Cash basis transition account"), reconcilable=True).id
 
@@ -1120,7 +1131,7 @@ class AccountChartTemplate(models.AbstractModel):
 
             account_xml_id = tax_template.get('cash_basis_transition_account_id')
             if account_xml_id:
-                tax_template['cash_basis_transition_account_id'] = existing_accounts[account_xml_id]
+                tax_template['cash_basis_transition_account_id'] = existing_accounts.get(account_xml_id)
 
         data = {
             'account.tax.group': tax_group_data,
@@ -1142,7 +1153,7 @@ class AccountChartTemplate(models.AbstractModel):
                 for idx, child_tax in enumerate(children_taxes):
                     children_taxes[idx] = f"{chart_template_code}_{child_tax}"
                 tax_data['children_tax_ids'] = ','.join(children_taxes)
-        return self._load_data(data)
+        return self.with_context(chart_template_load=True)._load_data(data)
 
     # --------------------------------------------------------------------------------
     # Root template functions
@@ -1392,7 +1403,12 @@ class AccountChartTemplate(models.AbstractModel):
         return res
 
     def _load_pre_defined_data(self, spec):
-        for company in self.env['res.company'].search([('chart_template', '!=', False)], order="parent_path"):
+        available_template_codes = list(self._get_chart_template_mapping())
+        companies = self.env['res.company'].search(
+            [('chart_template', 'in', available_template_codes)],
+            order="parent_path",
+        )
+        for company in companies:
             ChartTemplate = self.with_company(company)
             pre_defined_data = {
                 model: {

@@ -1,4 +1,3 @@
-import json
 import logging
 import re
 from collections import defaultdict
@@ -94,6 +93,7 @@ class AccountMoveLine(models.Model):
     is_storno = fields.Boolean(
         string="Company Storno Accounting",
         compute='_compute_is_storno', store=True, readonly=False, precompute=True,
+        copy=False,
         help="Utility field to express whether the journal item is subject to storno accounting",
     )
     sequence = fields.Integer(compute='_compute_sequence', store=True, readonly=False, precompute=True)
@@ -471,7 +471,7 @@ class AccountMoveLine(models.Model):
     )
     discount = fields.Float(
         string='Discount (%)',
-        digits='Discount',
+        min_display_digits='Discount',
         default=0.0,
     )
     tax_calculation_rounding_method = fields.Selection(
@@ -675,7 +675,7 @@ class AccountMoveLine(models.Model):
                     name = f'{line.move_id.ref} - {line.move_id.payment_reference}'
                 elif line.move_id.payment_reference:
                     name = line.move_id.payment_reference
-                elif line.move_id.move_type in ['in_invoice', 'in_refund'] and line.move_id.ref:
+                elif line.move_id.is_purchase_document(include_receipts=True) and line.move_id.ref:
                     name = line.move_id.ref
                 else:
                     name = False
@@ -825,7 +825,7 @@ class AccountMoveLine(models.Model):
 
         return [('account_id', operator, value)]
 
-    @api.depends('move_id.is_storno', 'price_unit', 'quantity')
+    @api.depends('move_id.is_storno', 'display_type', 'price_unit', 'quantity')
     def _compute_is_storno(self):
         for line in self:
             if not line.company_id.account_storno:
@@ -834,7 +834,7 @@ class AccountMoveLine(models.Model):
 
             # For invoice lines, we want to set is_storno based on the sign of the line if the entire move is not storno (not refund)
             # This allows setting is_storno to true or false depending on quantity and price_unit
-            if not line.move_id.is_storno and line in line.move_id.invoice_line_ids and line.quantity * line.price_unit:
+            if not line.move_id.is_storno and line.move_id.is_invoice(True) and line.display_type == 'product' and line.quantity * line.price_unit:
                 line.is_storno = line.quantity * line.price_unit < 0
 
     @api.depends('move_id')
@@ -903,44 +903,44 @@ class AccountMoveLine(models.Model):
 
         date_from = self.env.context.get('date_from')
         date_to = self.env.context.get('date_to')
-        historical, average, current = self.env['res.currency']._get_parsed_rates(self.env.companies - self.env.company, date_from, date_to)
+        rates, current = self.env['res.currency']._get_parsed_rates(
+            self.env.companies - self.env.company, date_from, date_to, current_date=self.env.context.get('cta_date_to'),
+        )
 
         raw_rates_alias = table._make_alias(f'raw_{currency_translation}')
-        raw_rates_table = SQL(
-            """(
-                SELECT %(historical)s::jsonb AS historical,
-                       %(average)s::jsonb AS average,
-                       %(current)s::jsonb AS current
-            )""",
-            historical=json.dumps(historical),
-            average=json.dumps(average),
-            current=json.dumps(current),
-        )
-        cta_alias = table._make_alias(currency_translation)
-        if currency_translation == 'cta':
-            conversion_table = SQL(
-                """(
-                    SELECT CASE WHEN %(base_line_account_type)s = 'equity' THEN (%(historical)s->>(%(base_line_company)s::text))::jsonb->>(%(base_line_date)s::text)
-                                WHEN %(base_line_account_type)s LIKE ANY (ARRAY['income%%', 'expense%%', 'equity_unaffected']) THEN %(average)s->>(%(base_line_company)s::text)
-                                ELSE %(current)s->>(%(base_line_company)s::text)
-                           END::numeric AS rate
-                )""",
-                base_line_date=table.date,
-                base_line_company=table.company_id,
-                base_line_account_type=table.account_id.account_type,
-                historical=raw_rates_alias.historical,
-                average=raw_rates_alias.average,
-                current=raw_rates_alias.current,
-            )
-        else:
-            conversion_table = SQL(
-                "(SELECT (%(current)s->>(%(base_line_company)s::text))::numeric AS rate)",
-                base_line_company=table.company_id,
-                current=raw_rates_alias.current,
-            )
+        raw_rates_table = SQL("(SELECT %s::jsonb AS current)", current)
         table._query.add_join(kind='JOIN', alias=raw_rates_alias, table=raw_rates_table, condition=SQL("TRUE"))
-        table._query.add_join(kind='LEFT JOIN LATERAL', alias=cta_alias, table=conversion_table, condition=SQL("TRUE"))
-        return SQL("COALESCE(%s, 1)", cta_alias.rate)
+        current_rate = SQL("(%s->>(%s::text))::numeric", raw_rates_alias.current, table.company_id)
+        if currency_translation != 'cta':
+            return SQL("COALESCE(%s, 1)", current_rate)
+
+        cta_alias = table._make_alias(currency_translation)
+        cta_table = SQL(
+            """(
+                SELECT period.company_id,
+                       period.date_from + rate.index::int - 1 AS date,
+                       rate.value AS historical,
+                       period.average,
+                       period.retained
+                  FROM jsonb_to_recordset(%s::jsonb) AS period(company_id int, date_from date, average numeric, retained numeric, historical numeric[]),
+                       unnest(period.historical) WITH ORDINALITY AS rate(value, index)
+            )""",
+            rates,
+        )
+        cta_condition = SQL("%s = %s AND %s = %s", cta_alias.company_id, table.company_id, cta_alias.date, table.date)
+        table._query.add_join(kind='LEFT JOIN', alias=cta_alias, table=cta_table, condition=cta_condition)
+        return SQL(
+            """COALESCE(CASE
+                   WHEN %(account_type)s = 'equity' THEN %(historical)s
+                   WHEN %(account_type)s = 'equity_retained' THEN %(retained)s
+                   WHEN %(account_type)s LIKE ANY (ARRAY['income%%', 'expense%%', 'equity_unaffected']) THEN %(average)s
+               END, %(current)s, 1)""",
+            account_type=table.account_id.account_type,
+            historical=cta_alias.historical,
+            retained=cta_alias.retained,
+            average=cta_alias.average,
+            current=current_rate,
+        )
 
     def _compute_sql_debit_converted(self, table):
         return SQL("(%s * %s)", table.consolidation_rate, table.debit)
@@ -951,7 +951,7 @@ class AccountMoveLine(models.Model):
     def _compute_sql_balance_converted(self, table):
         return SQL("(%s * %s)", table.consolidation_rate, table.balance)
 
-    @api.depends_context('allowed_company_ids', 'currency_translation')
+    @api.depends_context('allowed_company_ids', 'currency_translation', 'date_from', 'date_to', 'cta_date_to')
     def _compute_consolidation_rate(self):
         line2rate = {}
         if len(self.env.companies.currency_id) > 1:
@@ -1097,7 +1097,7 @@ class AccountMoveLine(models.Model):
             alias=partial_summary_alias,
             table=SQL("""(
                 SELECT COALESCE(-SUM(partial.amount), 0) as amount_to_date,
-                       COALESCE(ROUND(-SUM(partial.credit_amount_currency), curr.decimal_places), 0) AS amount_currency_to_date
+                       COALESCE(ROUND(-SUM(partial.debit_amount_currency), curr.decimal_places), 0) AS amount_currency_to_date
                   FROM account_partial_reconcile partial
                   JOIN res_currency curr ON curr.id = partial.debit_currency_id
                  WHERE partial.debit_move_id = %(base_line_id)s
@@ -1105,7 +1105,7 @@ class AccountMoveLine(models.Model):
               GROUP BY curr.id
              UNION ALL
                 SELECT COALESCE(SUM(partial.amount), 0) as amount_to_date,
-                       COALESCE(ROUND(SUM(partial.debit_amount_currency), curr.decimal_places), 0) AS amount_currency_to_date
+                       COALESCE(ROUND(SUM(partial.credit_amount_currency), curr.decimal_places), 0) AS amount_currency_to_date
                   FROM account_partial_reconcile partial
                   JOIN res_currency curr ON curr.id = partial.credit_currency_id
                  WHERE partial.credit_move_id = %(base_line_id)s
@@ -1360,7 +1360,15 @@ class AccountMoveLine(models.Model):
             else:
                 line.discount_allocation_key = False
 
-    @api.depends('account_id', 'company_id', 'currency_rate', 'move_id.line_ids.account_id', 'move_id.line_ids.discount', 'move_id.line_ids.analytic_distribution')
+    @api.depends(
+        'account_id', 'company_id', 'currency_rate',
+        'move_id.line_ids.account_id',
+        'move_id.line_ids.discount',
+        'move_id.line_ids.quantity',
+        'move_id.line_ids.price_unit',
+        'move_id.line_ids.tax_ids',
+        'move_id.line_ids.analytic_distribution',
+    )
     def _compute_discount_allocation_needed(self):
         def _get_discount_before_rounding(line):
             base_line = line.move_id._prepare_product_base_line_for_taxes_computation(line)
@@ -1778,6 +1786,8 @@ class AccountMoveLine(models.Model):
 
     @api.onchange('product_id')
     def _inverse_product_id(self):
+        if self.env.context.get('first_onchange_call') and self.account_id:
+            return
         if self.product_id or not self.account_id:
             self._conditional_add_to_compute('account_id', lambda line: (
                 line.display_type == 'product' and line.move_id.is_invoice(True)
@@ -2045,7 +2055,7 @@ class AccountMoveLine(models.Model):
     @api.model
     def search_fetch(self, domain, field_names=None, offset=0, limit=None, order=None):
         def to_tuple(t):
-            return tuple(map(to_tuple, t)) if isinstance(t, (list, tuple)) else t
+            return tuple(map(to_tuple, t)) if isinstance(t, (list, tuple, Domain)) else t
         order = (order or self._order)
         if not re.search(r'\bid\b', order):
             # Make an explicit order because we will need to reverse it
@@ -2220,11 +2230,18 @@ class AccountMoveLine(models.Model):
         hashed_moves = self.move_id.filtered('inalterable_hash')
         violated_fields = set(vals) & inalterable_fields
         if hashed_moves and violated_fields:
+            if hashed_moves.company_id == self.env.company:
+                entries = '\n'.join(hashed_moves.mapped('name'))
+            else:
+                entries = '\n'.join(
+                    f"{company.name}: {', '.join(moves.mapped('name'))}"
+                    for company, moves in hashed_moves.grouped('company_id').items()
+                )
             raise UserError(_(
                 "You cannot edit the following fields: %(fields)s.\n"
                 "The following entries are already hashed:\n%(entries)s",
                 fields=[f['string'] for f in self.fields_get(violated_fields).values()],
-                entries='\n'.join(hashed_moves.mapped('name')),
+                entries=entries,
             ))
 
         line_to_write = self
@@ -2266,6 +2283,21 @@ class AccountMoveLine(models.Model):
                 ):
                     lines_to_unreconcile += line
                     st_lines_to_unreconcile += (line.matched_debit_ids.debit_move_id + line.matched_credit_ids.credit_move_id).statement_line_id
+
+            # A draft invoice must not stay reconciled with lines of another commercial partner
+            # once its partner changes.
+            if (
+                line.matching_number
+                and line.parent_state == 'draft'
+                and line.move_id.is_invoice(include_receipts=True)
+                and self.env['account.move']._field_will_change(line, vals, 'partner_id')
+            ):
+                new_commercial_partner = self.env['res.partner'].browse(vals['partner_id']).commercial_partner_id
+                partials = line.matched_debit_ids + line.matched_credit_ids
+                counterparts = (partials.debit_move_id | partials.credit_move_id) - line
+                if counterparts.partner_id.commercial_partner_id - new_commercial_partner:
+                    lines_to_unreconcile += line
+                    st_lines_to_unreconcile += counterparts.statement_line_id
 
         lines_to_unreconcile.remove_move_reconcile()
         for st_line in st_lines_to_unreconcile:
@@ -2967,10 +2999,23 @@ class AccountMoveLine(models.Model):
         all_fully_reconciled_aml_ids = set()
         all_results = []
 
+        def is_exchange_line(aml):
+            # Lines only fixing the amount in company currency are matched first, whatever their date.
+            values = amls_values_map[aml]
+            currency = aml._get_reconciliation_aml_field_value('currency_id', shadowed_aml_values)
+            return (
+                currency != aml.company_currency_id
+                and currency.is_zero(values['amount_residual_currency'])
+                and not aml.company_currency_id.is_zero(values['amount_residual'])
+            )
+
         def process_amls(amls):
             remaining_amls = amls.filtered(lambda aml: aml.id not in all_fully_reconciled_aml_ids)
-            if len(remaining_amls.mapped('partner_id')) > 1:
-                remaining_amls = remaining_amls.sorted(lambda aml: (aml.partner_id and aml.partner_id.id) or False)
+            sort_by_partner = len(remaining_amls.mapped('partner_id')) > 1
+            remaining_amls = remaining_amls.sorted(lambda aml: (
+                sort_by_partner and ((aml.partner_id and aml.partner_id.id) or False),
+                not is_exchange_line(aml),
+            ))
             amls_results, fully_reconciled_aml_ids = self._prepare_reconciliation_amls(
                 [
                     amls_values_map[aml]
@@ -3526,13 +3571,15 @@ class AccountMoveLine(models.Model):
             if line.matching_number and line.matching_number.startswith('I')
         })
         if temp_numbers:
-            for _matching_number, account, lines in self._read_group(
-                domain=[('matching_number', 'in', temp_numbers)],
-                groupby=['matching_number', 'account_id'],
-                aggregates=['id:recordset'],
-            ):
-                if all(move.state == 'posted' for move in lines.move_id):
-                    lines.with_context(no_exchange_difference=True, no_cash_basis=True).reconcile()
+            self.with_context(no_exchange_difference=True, no_cash_basis=True)._reconcile_plan([
+                lines
+                for _matching_number, _account, lines in self._read_group(
+                    domain=[('matching_number', 'in', temp_numbers)],
+                    groupby=['matching_number', 'account_id'],
+                    aggregates=['id:recordset'],
+                )
+                if all(move.state == 'posted' for move in lines.move_id)
+            ])
 
     def _get_matched_move_ids(self):
         """ Return a record set with both self.matched_debit_ids & self.matched_credit_ids """
@@ -3930,7 +3977,7 @@ class AccountMoveLine(models.Model):
         Intended to be overriden in localization.
         """
         self.ensure_one()
-        return self.move_id.state == 'posted'
+        return self.move_id.state == 'posted' or self.move_id.payment_state == 'invoicing_legacy'
 
     def _get_aml_vals(self, hide_taxes):
         self.ensure_one()
@@ -4057,7 +4104,7 @@ class AccountMoveLine(models.Model):
         """Return a formatted list of dicts representing the child lines of the given section or subsection."""
         self.ensure_one()
 
-        children_lines = self.move_id.invoice_line_ids.filtered(lambda l: self in {l.parent_id, l.parent_id.parent_id})
+        children_lines = self.move_id.invoice_line_ids.filtered(lambda l: self in {l.parent_id, l.parent_id.parent_id}).sorted('sequence')
         subsection_lines = children_lines.filtered(lambda l: l.display_type == 'line_subsection')
         direct_children_lines = children_lines.filtered(lambda l: l.parent_id == self and l.display_type != 'line_subsection')
 

@@ -182,7 +182,7 @@ test("Message unread counter", async () => {
     await contains(".o-mail-MessagingMenu-tab:has(:text('Live Chats')) .badge:text(1)");
 });
 
-test("looking for help shows self chats first", async () => {
+test("help needed filter lists the chats of others above own chats", async () => {
     mockDate("2023-01-03 14:00:00");
     const pyEnv = await startServer();
     pyEnv["res.users"].write([serverState.userId], {
@@ -228,8 +228,10 @@ test("looking for help shows self chats first", async () => {
     await openDiscuss(nonSelfChannelId);
     await click("button:text('Help needed')");
     await waitFor(`
-        .o-mail-MessagingMenuItem:has(:text('Visitor #2'))
+        .o-mail-MessagingMenu-sectionTitle:text('Looking for help')
         + .o-mail-MessagingMenuItem:has(:text('Visitor #1'))
+        + .o-mail-MessagingMenu-sectionTitle:text('My chats')
+        + .o-mail-MessagingMenuItem:has(:text('Visitor #2'))
     `);
 });
 
@@ -311,6 +313,40 @@ test("show looking for help duration when the agent is a member of the chat", as
     await waitFor(
         ".o-mail-MessagingMenuItem:has(:text(Visitor #1)) .o-livechat-LookingForHelp-timer:text(< 1m)"
     );
+});
+
+test("leaving a live chat looking for help does not re-open it", async () => {
+    const pyEnv = await startServer();
+    pyEnv["res.users"].write([serverState.userId], {
+        group_ids: pyEnv["res.groups"]
+            .search_read([["id", "=", serverState.groupLivechatId]])
+            .map(({ id }) => id),
+    });
+    const channelId = pyEnv["discuss.channel"].create({
+        channel_member_ids: [
+            Command.create({ partner_id: serverState.partnerId, livechat_member_type: "agent" }),
+            Command.create({
+                partner_id: pyEnv["res.partner"].create({ name: "Other Agent" }),
+                livechat_member_type: "agent",
+            }),
+            Command.create({
+                guest_id: pyEnv["mail.guest"].create({ name: "Visitor #1" }),
+                livechat_member_type: "visitor",
+            }),
+        ],
+        channel_type: "livechat",
+        livechat_status: "need_help",
+    });
+    await start();
+    await openDiscuss(channelId);
+    await contains(".o-mail-DiscussContent-threadName", { value: "Visitor #1" });
+    await click(".o-mail-MessagingMenuItem:has(:text('Visitor #1')) [title='Chat Actions']");
+    await click(".o-dropdown-item:contains('Leave Conversation')");
+    await contains(".o-mail-DiscussContent:text(No conversation selected.)");
+    await contains(".o-mail-MessagingMenuItem:has(:text('Visitor #1'))");
+    await click(".o-mail-MessagingMenu-tab[data-id=chat]");
+    await click(".o-mail-MessagingMenu-tab[data-id=livechat]");
+    await contains(".o-mail-DiscussContent:text(No conversation selected.)");
 });
 
 test("sidebar: leave non-livechat channel removes it from sidebar", async () => {

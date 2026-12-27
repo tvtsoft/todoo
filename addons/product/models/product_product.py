@@ -9,7 +9,7 @@ from odoo.fields import Domain
 from odoo.tools import float_compare, groupby, OrderedSet
 from odoo.tools.image import is_image_size_above
 from odoo.tools.misc import unique
-from odoo.tools.sql import SQL
+from odoo.tools.sql import SQL, escape_like_value
 
 
 class ProductProduct(models.Model):
@@ -578,6 +578,7 @@ class ProductProduct(models.Model):
 
     @api.depends('product_tag_ids', 'additional_product_tag_ids')
     def _compute_all_product_tag_ids(self):
+        (self.product_tag_ids | self.additional_product_tag_ids).fetch(['sequence'])
         for product in self:
             product.all_product_tag_ids = (
                 product.product_tag_ids | product.additional_product_tag_ids
@@ -1032,7 +1033,7 @@ class ProductProduct(models.Model):
             domain = Domain(domain) & Domain('categ_id', 'child_of', self.env.context['search_default_categ_id'])
         return super()._search(domain, *args, **kwargs)
 
-    @api.depends('name', 'default_code', 'product_tmpl_id')
+    @api.depends('name', 'default_code', 'product_tmpl_id', 'purchase_ok')
     @api.depends_context('display_default_code', 'seller_id', 'company_id', 'partner_id', 'formatted_display_name', 'lang')
     def _compute_display_name(self):
 
@@ -1059,7 +1060,8 @@ class ProductProduct(models.Model):
         if partner_ids:
             # prefetch the fields used by the `display_name`
             supplier_info = self.env['product.supplierinfo'].sudo().search_fetch(
-                [('product_tmpl_id', 'in', product_template_ids), ('partner_id', 'in', partner_ids)],
+                [('product_tmpl_id', 'in', product_template_ids), ('partner_id', 'in', partner_ids),
+                 ('product_tmpl_id.purchase_ok', '=', True)],
                 ['product_tmpl_id', 'product_id', 'company_id', 'product_name', 'product_code'],
             )
             supplier_info_by_template = {}
@@ -1176,8 +1178,11 @@ class ProductProduct(models.Model):
         products = self.browse()
         domain = Domain(domain or Domain.TRUE)
         if operator in positive_operators:
-            code_operator = '=ilike' if operator == 'ilike' else '='
-            products = self.search_fetch(domain & Domain('default_code', code_operator, name), ['display_name'], limit=limit) \
+            if operator == 'ilike':
+                code_domain = Domain('default_code', '=ilike', escape_like_value(name))
+            else:
+                code_domain = Domain('default_code', '=', name)
+            products = self.search_fetch(domain & code_domain, ['display_name'], limit=limit) \
                 or self.search_fetch(domain & Domain('barcode', '=', name), ['display_name'], limit=limit)
         if not products:
             if is_positive:
@@ -1461,3 +1466,10 @@ class ProductProduct(models.Model):
 
     def _get_main_uom(self):
         return self.product_tmpl_id._get_main_uom()
+
+    @api.model
+    def search_panel_select_range(self, field_name, **kwargs):
+        result = super().search_panel_select_range(field_name, **kwargs)
+        if field_name == 'categ_id' and self.env.context.get('product_catalog_order_model') and 'values' in result:
+            result['values'].sort(key=lambda v: v.get('display_name', ''))
+        return result

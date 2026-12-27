@@ -321,19 +321,21 @@ class Many2one(_Relational):
             self._update_cache(record, self.convert_to_cache(value, record, validate=False))
 
     def convert_to_column(self, value, record, values=None, validate=True):
+        if validate:
+            value = self.convert_to_cache(value, record)
         return value or None
 
     def convert_to_cache(self, value, records, validate=True):
         # cache format: id or None
         if type(value) is int or type(value) is NewId:
-            id_ = value
+            id_ = None if value == 0 else value
         elif isinstance(value, BaseModel):
             if validate and (value._name != self.comodel_name or len(value) > 1):
                 raise ValueError("Wrong value for %s: %r" % (self, value))
             id_ = value._ids[0] if value._ids else None
         elif isinstance(value, tuple):
             # value is either a pair (id, name), or a tuple of ids
-            id_ = value[0] if value else None
+            return self.convert_to_cache(value[0], records, validate=validate) if value else None
         elif isinstance(value, dict):
             # return a new record (with the given field 'id' as origin)
             comodel = records.env[self.comodel_name]
@@ -356,8 +358,8 @@ class Many2one(_Relational):
 
     def convert_to_record_multi(self, values, records):
         # return the ids as a recordset without duplicates
-        prefetch_ids = Prefetch.relational(self, records)
         ids = tuple(unique(id_ for id_ in values if id_ is not None))
+        prefetch_ids = Prefetch.relational(self, records, ids)
         return records.pool[self.comodel_name](records.env, ids, prefetch_ids)
 
     def convert_to_read(self, value, record, use_display_name=True):
@@ -448,6 +450,9 @@ class Many2one(_Relational):
         if value is None:
             return
         corecord = self.convert_to_record(value, records)
+        if corecord.id and not all(records._ids):
+            # the inverse of a real record only contains real records
+            records = records.filtered('id').with_prefetch(records._prefetch_ids)
         for invf in records.pool.field_inverses[self]:
             valid_records = records.filtered_domain(invf.get_comodel_domain(corecord))
             if not valid_records:
@@ -513,9 +518,8 @@ class Many2one(_Relational):
             assert bypass_access
             cotable = self.join(table._sudo())
             cotable = cotable._with_model(comodel)  # reset env
-            if not positive:
-                value = (~value).optimize_full(comodel)
-            sql = value._to_sql(cotable)
+            codomain = value if positive else (~value).optimize_full(comodel)
+            sql = codomain._to_sql(cotable)
             if self.company_dependent:
                 sql = self._condition_to_sql_company(table, sql, field_expr, operator, value)
             if can_be_null:
@@ -554,7 +558,7 @@ class Many2one(_Relational):
         model = table._model
         comodel = model.env[self.comodel_name]
         can_be_null = self not in model.env.registry.not_null_fields
-        if self.compute_sudo or self.delegate or model.env.su:
+        if self.delegate or model.env.su:
             coquery = None
         else:
             coquery = comodel.with_context(_generating_sql_for_fields=True)._search(Domain.TRUE, active_test=False)
@@ -691,7 +695,7 @@ class _RelationalMulti(_Relational):
 
     def convert_to_record(self, value, record: BaseModel):
         # use registry to avoid creating a recordset for the model
-        prefetch_ids = Prefetch.relational(self, record)
+        prefetch_ids = Prefetch.relational(self, record, value)
         env = record.env
         Comodel = env.registry[self.comodel_name]
         corecords = Comodel(env, value, prefetch_ids)
@@ -703,7 +707,7 @@ class _RelationalMulti(_Relational):
             read_access = env._access_cache[Comodel._name]
             if all(map(read_access.get, corecords._ids)):
                 pass  # all records are accessible
-            elif all(map(read_access.__contains__, corecords._origin)):
+            elif all(map(read_access.__contains__, corecords._origin._ids)):
                 # we have a value for all origins in access
                 # consider inaccessible records as inaccessible
                 if not corecords.browse().has_access('read'):
@@ -857,19 +861,22 @@ class _RelationalMulti(_Relational):
         if isinstance(value, Domain):
             domain = value & field_domain
             bypass_access = self.bypass_search_access or operator in ('any!', 'not any!')
+            registry = model.env.registry
             if (
-                domain.is_condition('id', operator='any!', value=Query)
-                and model._search is BaseModel._search
-                and not (model._active_name and model.env.context.get('active_test', True))
+                bypass_access
+                and domain.is_condition('id', operator='any!', value=Query)
+                and registry[comodel._name]._search is BaseModel._search
+                and not (comodel._active_name and comodel.env.context.get('active_test', True))
             ):
-                # ('id', 'any!', Query), so we can just use the query
+                # ('id', 'any!', Query), and comodel._search() would neither
+                # add access rules, nor filter on active, nor be overridden:
+                # so we can just use the query
                 query = domain.value
             else:
-                registry = model.env.registry
                 for inverse_field in registry.field_inverses[self]:
                     # if the inverse is a column, already make sure it's set
                     # this is usually the case for one2many
-                    if inverse_field.column_type and inverse_field not in comodel.env.registry.not_null_fields:
+                    if inverse_field.column_type and inverse_field not in registry.not_null_fields:
                         domain &= Domain(inverse_field.name, '!=', False)
                 query = comodel._search(domain, bypass_access=bypass_access)
             assert isinstance(query, Query)

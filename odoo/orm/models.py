@@ -1033,48 +1033,50 @@ class BaseModel(metaclass=MetaModel):
 
             errors = 0
             # try again, this time record by record
-            for i, rec_data in enumerate(data_list, 1):
-                try:
-                    rec = self._load_records([rec_data], mode == 'update')
-                    cr.flush()  # make sure flush exceptions are raised here
-                    ids.append(rec.id)
-                except psycopg2.Warning as e:
-                    savepoint.rollback()
-                    info = rec_data['info']
-                    messages.append(dict(info, type='warning', message=str(e)))
-                except psycopg2.Error as e:
-                    savepoint.rollback()
-                    info = rec_data['info']
-                    pg_error_info = {'message': self._sql_error_to_message(e)}
-                    if e.diag.table_name == self._table:
-                        e_fields = get_columns_from_sql_diagnostics(self.env.cr, e.diag, check_registry=True)
-                        if len(e_fields) == 1:
-                            pg_error_info['field'] = e_fields[0]
-                    messages.append(dict(info, type='error', **pg_error_info))
-                    # Failed to write, log to messages, rollback savepoint (to
-                    # avoid broken transaction) and keep going
-                    errors += 1
-                except UserError as e:
-                    savepoint.rollback()
-                    info = rec_data['info']
-                    messages.append(dict(info, type='error', message=str(e)))
-                    errors += 1
-                except Exception as e:  # noqa: BLE001
-                    savepoint.rollback()
-                    _logger.debug("Error while loading record", exc_info=True)
-                    info = rec_data['info']
-                    message = _('Unknown error during import: %(error_type)s: %(error_message)s', error_type=e.__class__, error_message=e)
-                    moreinfo = _('Resolve other errors first')
-                    messages.append(dict(info, type='error', message=message, moreinfo=moreinfo))
-                    # Failed for some reason, perhaps due to invalid data supplied,
-                    # rollback savepoint and keep going
-                    errors += 1
-                if errors >= 10 and (errors >= i / 10):
-                    messages.append({
-                        'type': 'warning',
-                        'message': _("Found more than 10 errors and more than one error per 10 records, interrupted to avoid showing too many errors.")
-                    })
-                    break
+            with cr.savepoint() as retry_savepoint:
+                for i, rec_data in enumerate(data_list, 1):
+                    try:
+                        rec = self._load_records([rec_data], mode == 'update')
+                        cr.flush()  # make sure flush exceptions are raised here
+                        ids.append(rec.id)
+                    except psycopg2.Warning as e:
+                        retry_savepoint.rollback()
+                        info = rec_data['info']
+                        messages.append(dict(info, type='error', message=str(e)))
+                        errors += 1
+                    except psycopg2.Error as e:
+                        retry_savepoint.rollback()
+                        info = rec_data['info']
+                        pg_error_info = {'message': self._sql_error_to_message(e)}
+                        if e.diag.table_name == self._table:
+                            e_fields = get_columns_from_sql_diagnostics(self.env.cr, e.diag, check_registry=True)
+                            if len(e_fields) == 1:
+                                pg_error_info['field'] = e_fields[0]
+                        messages.append(dict(info, type='error', **pg_error_info))
+                        # Failed to write, log to messages, rollback savepoint (to
+                        # avoid broken transaction) and keep going
+                        errors += 1
+                    except UserError as e:
+                        retry_savepoint.rollback()
+                        info = rec_data['info']
+                        messages.append(dict(info, type='error', message=str(e)))
+                        errors += 1
+                    except Exception as e:  # noqa: BLE001
+                        retry_savepoint.rollback()
+                        _logger.debug("Error while loading record", exc_info=True)
+                        info = rec_data['info']
+                        message = _('Unknown error during import: %(error_type)s: %(error_message)s', error_type=e.__class__, error_message=e)
+                        moreinfo = _('Resolve other errors first')
+                        messages.append(dict(info, type='error', message=message, moreinfo=moreinfo))
+                        # Failed for some reason, perhaps due to invalid data supplied,
+                        # rollback savepoint and keep going
+                        errors += 1
+                    if errors >= 10 and (errors >= i / 10):
+                        messages.append({
+                            'type': 'warning',
+                            'message': _("Found more than 10 errors and more than one error per 10 records, interrupted to avoid showing too many errors.")
+                        })
+                        break
             if errors > 0 and global_error_message and global_error_message not in messages:
                 # If we cannot create the records 1 by 1, we display the error raised when we created the records simultaneously
                 messages.insert(0, global_error_message)
@@ -1668,7 +1670,7 @@ class BaseModel(metaclass=MetaModel):
 
         # delegate the default properties to the properties field
         for field in self._fields.values():
-            if field.type == 'properties':
+            if field.type == 'properties' and not avoid(field):
                 defaults[field.name] = field._add_default_values(self.env, defaults)
 
         return defaults
@@ -2260,7 +2262,7 @@ class BaseModel(metaclass=MetaModel):
                         query._order_groupby.insert(0, groupby_terms[term])
                         groupby_terms[term] = SQL(", ").join(query._order_groupby)
                         query._order_groupby.clear()
-            elif field and field.type == 'selection':
+            elif field and field.type == 'selection' and not field.order_by_key:
                 sql_keys = list(field.get_values(self.env))
                 sql_expr = SQL("array_position(%s::text[], %s::text)", sql_keys, groupby_terms[term])
                 orderby_terms.append(SQL("%s %s %s", sql_expr, sql_direction, sql_nulls))
@@ -3004,6 +3006,8 @@ class BaseModel(metaclass=MetaModel):
             if not record:
                 return None
             field = field.related_field
+        if not field.store:
+            return None
         return field._get_stored_translations(record)
 
     def _get_base_lang(self) -> str:
@@ -4823,9 +4827,12 @@ class BaseModel(metaclass=MetaModel):
             # order on many2one values
             terms = []
             nulls_code = nulls._sql_tuple[0]
+            # The null-ordering expression must be grouped too.
             if nulls_code == 'NULLS FIRST':
+                table._query._order_groupby.append(sql_field)
                 terms.append(SQL("%s IS NOT NULL", sql_field))
             elif nulls_code == 'NULLS LAST':
+                table._query._order_groupby.append(sql_field)
                 terms.append(SQL("%s IS NULL", sql_field))
 
             # LEFT JOIN the comodel table, in order to include NULL values, too
@@ -4846,7 +4853,7 @@ class BaseModel(metaclass=MetaModel):
             sql_field = sql_field[property_name]
         if field.type == 'boolean' and field not in self.env.registry.not_null_fields:
             sql_field = SQL("COALESCE(%s, FALSE)", sql_field)
-        elif field.type == 'selection':
+        elif field.type == 'selection' and not field.order_by_key:
             sql_keys = list(field.get_values(self.env))
             sql_field = SQL("array_position(%s::text[], %s::text)", sql_keys, sql_field)
 
@@ -5559,7 +5566,7 @@ class BaseModel(metaclass=MetaModel):
 
             # set inverse fields on new records in the comodel
             if field.relational:
-                inv_recs = self[field.name].filtered(lambda r: not r.id)
+                inv_recs = field.convert_to_record(value, self).filtered(lambda r: not r.id)
                 if not inv_recs:
                     continue
                 # we need to adapt the value of the inverse fields to integrate self into it:
@@ -6016,7 +6023,7 @@ class BaseModel(metaclass=MetaModel):
                 raise TypeError(f"inconsistent models in: {self} + {other}")
             if other:
                 ids = self._ids + other._ids
-                return self.__class__(self.env, ids, Prefetch.union(ids, self._prefetch_ids, other._prefetch_ids))
+                return self.__class__(self.env, ids, Prefetch.union(self._prefetch_ids, other._prefetch_ids))
         except AttributeError:
             raise TypeError(f"unsupported operand types in: {self} + {other!r}")
         return self
@@ -6046,7 +6053,7 @@ class BaseModel(metaclass=MetaModel):
         if len(prefetch_ids_list) == 1:
             prefetch_ids = prefetch_ids_list[0]
         else:
-            prefetch_ids = Prefetch.union(ids, *prefetch_ids_list)
+            prefetch_ids = Prefetch.union(*prefetch_ids_list)
         return self.__class__(self.env, ids, prefetch_ids)
 
     def __sub__(self, other) -> Self:
@@ -6058,7 +6065,7 @@ class BaseModel(metaclass=MetaModel):
                 raise TypeError(f"inconsistent models in: {self} - {other}")
             other_ids = set(other._ids)
             ids = tuple(id_ for id_ in self._ids if id_ not in other_ids)
-            return self.__class__(self.env, ids, Prefetch.union(ids, self._prefetch_ids))
+            return self.__class__(self.env, ids, self._prefetch_ids)
         except AttributeError:
             raise TypeError(f"unsupported operand types in: {self} - {other!r}")
 
@@ -6071,7 +6078,7 @@ class BaseModel(metaclass=MetaModel):
                 raise TypeError(f"inconsistent models in: {self} & {other}")
             other_ids = set(other._ids)
             ids = tuple({id_: None for id_ in self._ids if id_ in other_ids})
-            return self.__class__(self.env, ids, Prefetch.union(ids, self._prefetch_ids))
+            return self.__class__(self.env, ids, self._prefetch_ids)
         except AttributeError:
             raise TypeError(f"unsupported operand types in: {self} & {other!r}")
 
@@ -6084,7 +6091,7 @@ class BaseModel(metaclass=MetaModel):
                 raise TypeError(f"inconsistent models in: {self} | {other}")
             if other:
                 ids = tuple(dict.fromkeys(self._ids + other._ids))
-                return self.__class__(self.env, ids, Prefetch.union(ids, self._prefetch_ids, other._prefetch_ids))
+                return self.__class__(self.env, ids, Prefetch.union(self._prefetch_ids, other._prefetch_ids))
         except AttributeError:
             raise TypeError(f"unsupported operand types in: {self} | {other!r}")
         return self
@@ -6114,7 +6121,7 @@ class BaseModel(metaclass=MetaModel):
         if len(prefetch_ids_list) == 1:
             prefetch_ids = prefetch_ids_list[0]
         else:
-            prefetch_ids = Prefetch.union(ids, *prefetch_ids_list)
+            prefetch_ids = Prefetch.union(*prefetch_ids_list)
         return self.__class__(self.env, ids, prefetch_ids)
 
     def __eq__(self, other):
@@ -6200,11 +6207,9 @@ class BaseModel(metaclass=MetaModel):
             return self._fields[key].__get__(self)
         if isinstance(key, slice):
             ids = self._ids[key]
-            prefetch_ids = Prefetch.union(ids, self._prefetch_ids)
         else:
             ids = (self._ids[key],)
-            prefetch_ids = self._prefetch_ids
-        return self.__class__(self.env, ids, prefetch_ids)
+        return self.__class__(self.env, ids, self._prefetch_ids)
 
     def __setitem__(self, key: str, value: typing.Any):
         """ Assign the field ``key`` to ``value`` in record ``self``. """

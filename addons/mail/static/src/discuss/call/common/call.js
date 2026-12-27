@@ -138,8 +138,11 @@ export class Call extends Component {
             return { surfaces, hasMoreCards };
         });
         onMounted(() => {
-            this.resizeObserver = new ResizeObserver(() => this.requestLayout());
             const gridEl = this.gridRef();
+            // When the call is in PiP, use the ResizeObserver of the PiP window:
+            // the one of the main tab doesn't run while that tab is hidden.
+            const { ResizeObserver } = gridEl?.ownerDocument.defaultView ?? window;
+            this.resizeObserver = new ResizeObserver(() => this.requestLayout());
             if (gridEl) {
                 this.resizeObserver.observe(gridEl);
             }
@@ -160,9 +163,15 @@ export class Call extends Component {
             this.syncFocusedSession();
             this.requestLayout();
         });
-        useHotkey("shift+d", () => this.rtc.toggleDeafen());
-        useHotkey("shift+m", ({ target }) => this.rtc.toggleMicrophone({ rootRef: () => target }));
-        useHotkey("shift+h", () => this.rtc.raiseHand(!this.rtc.selfSession.raisingHand));
+        useHotkey("shift+d", () => this.rtc.toggleDeafen(), {
+            isAvailable: () => Boolean(this.rtc.selfSession),
+        });
+        useHotkey("shift+m", ({ target }) => this.rtc.toggleMicrophone({ rootRef: () => target }), {
+            isAvailable: () => Boolean(this.rtc.selfSession),
+        });
+        useHotkey("shift+h", () => this.rtc.raiseHand(!this.rtc.selfSession.raisingHand), {
+            isAvailable: () => Boolean(this.rtc.selfSession),
+        });
         useSubEnv({
             inDiscussCallView: {
                 dragInsetBy: (surfaceKey, dX, dY) => this.dragInsetBy(surfaceKey, dX, dY),

@@ -506,6 +506,54 @@ class TestLeaveRequests(TestHrHolidaysCommon):
             "Allocation-required type should appear when all employees have valid allocations")
 
     @users('Titus')
+    def test_create_group_leave_refuse_conflicting_leave_without_hr_right(self):
+        """ The group time off refuses the conflicting time off of the employees, even the ones the
+        Time Off Responsible can't refuse by themselves (validated by a Time Off Officer). """
+        leave_date = date_utils.start_of(date.today() + relativedelta(weeks=2), 'week')
+        leave = self.env['hr.leave'].sudo().create({
+            'employee_id': self.employee_emp_id,
+            'work_entry_type_id': self.holidays_type_1.id,
+            'request_date_from': leave_date,
+            'request_date_to': leave_date,
+        })
+        leave.action_approve()
+        self.assertEqual(leave.state, 'validate')
+
+        self.env['hr.leave.generate.multi.wizard'].create({
+            'work_entry_type_id': self.holidays_type_1.id,
+            'date_from': leave_date,
+            'date_to': leave_date,
+            'employee_ids': self.employee_emp.ids,
+        }).action_generate_time_off()
+
+        self.assertEqual(leave.state, 'refuse')
+        group_leave = self.env['hr.leave'].search([('employee_id', '=', self.employee_emp_id), ('id', '!=', leave.id)])
+        self.assertEqual(len(group_leave), 1)
+
+    @users('Titus')
+    def test_create_group_leave_conflicting_leave_without_write_right(self):
+        """ The group time off can't refuse a conflicting time off the Time Off Responsible isn't allowed to modify. """
+        leave_date = date_utils.start_of(date.today() + relativedelta(weeks=2), 'week')
+        leave = self.env['hr.leave'].sudo().create({
+            'employee_id': self.employee_responsible.id,
+            'work_entry_type_id': self.holidays_type_1.id,
+            'request_date_from': leave_date,
+            'request_date_to': leave_date,
+        })
+        leave.action_approve()
+        self.assertEqual(leave.state, 'validate')
+
+        leave_wizard = self.env['hr.leave.generate.multi.wizard'].create({
+            'work_entry_type_id': self.holidays_type_1.id,
+            'date_from': leave_date,
+            'date_to': leave_date,
+            'employee_ids': self.employee_responsible.ids,
+        })
+        with self.assertRaises(AccessError):
+            leave_wizard.action_generate_time_off()
+        self.assertEqual(leave.state, 'validate')
+
+    @users('Titus')
     def test_create_group_leave_form_allocation_mode_without_hr_right(self):
         employee_1, employee_2, employee_3 = self.env['hr.employee'].sudo().create([
             {
@@ -853,6 +901,18 @@ class TestLeaveRequests(TestHrHolidaysCommon):
         })
 
         self.assertEqual(leave5.number_of_hours, 10)
+
+        leave6 = self.env['hr.leave'].with_context(leave_fast_create=True).create({
+            'name': 'Holiday over 2 days in hours',
+            'employee_id': employee.id,
+            'work_entry_type_id': work_entry_type.id,
+            'request_date_from': fields.Datetime.from_string('2019-12-30'),
+            'request_date_to': fields.Datetime.from_string('2019-12-31'),
+            'request_hour_from': 9,
+            'request_hour_to': 12,
+        })
+
+        self.assertEqual(leave6.number_of_days, 2)
 
     def test_number_of_hours_global_leave(self):
         # Check that the field number_of_hours
@@ -1657,10 +1717,10 @@ class TestLeaveRequests(TestHrHolidaysCommon):
 
     def test_filter_time_off_type_multiple_employees(self):
         """ This test mimics the behavior of creating time off for multiple employees.
-        We check that the time off types that the user can select are correct.
-        In this example, we use a time off type that requires allocations.
-        Only the current user has an allocation for the time off type.
-        This time off type should not appear when multiple employees are select (user included or not).
+        We check that the time types that the user can select are correct.
+        In this example, we use a time type that requires allocations.
+        Only the current user has an allocation for the time type.
+        This time type should not appear when multiple employees are select (user included or not).
         """
         self.assertFalse(self.env['hr.leave.allocation'].search([['work_entry_type_id', '=', self.holidays_type_2.id]]))
 
@@ -2184,6 +2244,7 @@ class TestLeaveRequests(TestHrHolidaysCommon):
             'request_hour_to': 20,
         })
         self.assertEqual(irregular_leave.duration_display, '6:12 hours')
+        self.assertEqual(irregular_leave.number_of_days, 1.07)
 
         irregular_leave2 = self.env['hr.leave'].with_user(self.user_employee_id).create({
             'name': 'Wednesday To Friday',
@@ -2195,6 +2256,7 @@ class TestLeaveRequests(TestHrHolidaysCommon):
             'request_hour_to': 9,
         })
         self.assertEqual(irregular_leave2.duration_display, '8:36 hours')
+        self.assertEqual(irregular_leave2.number_of_days, 1.394)
 
     def test_time_off_creation_without_allocation(self):
         work_entry_type = self.env['hr.work.entry.type'].create({
@@ -2919,6 +2981,24 @@ class TestLeaveRequests(TestHrHolidaysCommon):
         hourly_leave.invalidate_recordset()
         self.assertEqual(hourly_leave.state, 'validate')
 
+    def test_flexible_schedule_hourly_leave_days(self):
+        """Check that an hourly time off of a flexible employee counts its days on the average hours per day."""
+        self.employee_emp.resource_calendar_id = self.calendar_flexible_40_8
+        self.holidays_type_1.request_unit = 'hour'
+
+        leave = self.env['hr.leave'].create({
+            'name': 'Hourly Leave',
+            'employee_id': self.employee_emp.id,
+            'work_entry_type_id': self.holidays_type_1.id,
+            'request_date_from': '2025-08-29',
+            'request_date_to': '2025-08-29',
+            'request_hour_from': 8,
+            'request_hour_to': 12,
+        })
+
+        self.assertEqual(leave.number_of_hours, 4.0)
+        self.assertEqual(leave.number_of_days, 0.5)
+
     def test_leave_request_both_notified_users(self):
         """ Test the Fallback to Responsible Users are notified when a leave request is made
         with ("both","By Employee's Approver and Time Off Officer") set for leave_validation_type,
@@ -3150,6 +3230,15 @@ class TestLeaveRequests(TestHrHolidaysCommon):
             self.assertEqual(form.request_date_from, self.tuesday)
             self.assertEqual(form.request_date_to, self.tuesday)
         self.assertEqual((form.record.request_hour_from, form.record.request_hour_to), (9, 13))
+
+    def test_a_request_in_hours_saved_from_the_form_counts_its_days(self):
+        """ A request in hours saved from the form is counted in days too. """
+        with Form(self.env['hr.leave']) as form:
+            form.employee_id = self.employee_emp
+            form.work_entry_type_id = self.holidays_type_hours
+            form.request_date_hour_from = self._utc(datetime(2030, 9, 3, 9, 0))
+            form.request_date_hour_to = self._utc(datetime(2030, 9, 3, 12, 0))
+        self.assertRecordValues(form.record, [{'number_of_hours': 3, 'number_of_days': 0.375}])
 
     def test_a_write_that_moves_one_bound_answers_the_other(self):
         """ A save has nothing of the pair in cache: the bound the client did not write
@@ -3572,7 +3661,7 @@ class TestLeaveRequests(TestHrHolidaysCommon):
         self.assertIn(
             unselectable_type,
             manager_allowed,
-            "A holiday manager should still be able to select an unselectable time off type",
+            "A holiday manager should still be able to select an unselectable time type",
         )
 
         leave.invalidate_recordset(['allowed_work_entry_type_ids'])
@@ -3580,7 +3669,7 @@ class TestLeaveRequests(TestHrHolidaysCommon):
         self.assertNotIn(
             unselectable_type,
             employee_allowed,
-            "A regular user must not be able to select an unselectable time off type",
+            "A regular user must not be able to select an unselectable time type",
         )
 
     def test_leave_autovalidation_for_manager(self):
@@ -3634,3 +3723,92 @@ class TestLeaveRequests(TestHrHolidaysCommon):
                          (overtime_rule.work_entry_type_id,
                           self._utc(self._wall(self.monday, 16)), self._utc(self._wall(self.monday, 18))),
                          "the 2 hours beyond the schedule are overtime")
+
+    def test_export_reimport_time_off(self):
+        """ The file of "Export All" (hr_leave_export.js) is re-imported in place: a pending
+        request is updated instead of duplicated, and an approved one is refused with an
+        explanation."""
+        # requested by the employee himself, so that it is not approved right away
+        leaves = self.env['hr.leave'].with_user(self.user_hrmanager_id).create([{
+            'employee_id': self.employee_hrmanager_id,
+            'work_entry_type_id': self.holidays_type_1.id,
+            'request_date_from': request_date,
+            'request_date_to': request_date,
+        } for request_date in ('2026-03-02', '2026-03-09')]).with_env(self.env)
+        pending_leave, approved_leave = leaves
+        approved_leave._action_validate()
+        self.assertEqual(leaves.mapped('state'), ['confirm', 'validate'])
+
+        # same fields as TIME_OFF_EXPORT_FIELDS in hr_leave_export.js, whose "External ID"
+        # header is the one the import auto-maps to the id field
+        export_fields = ['id', 'employee_id', 'work_entry_type_id/id', 'request_date_from', 'request_date_to']
+        rows = [[str(value) for value in row] for row in leaves.export_data(export_fields)['datas']]
+
+        def import_rows(rows):
+            # what the import wizard calls, with the context it sets
+            return self.env['hr.leave'].with_context(import_file=True).load(export_fields, rows)
+
+        pending_row = [*rows[0][:3], '2026-03-03', '2026-03-03']
+        result = import_rows([pending_row])
+        self.assertFalse(result['messages'])
+        self.assertEqual(result['ids'], pending_leave.ids, "The pending request is updated, not duplicated")
+        self.assertEqual(pending_leave.request_date_from, date(2026, 3, 3))
+        self.assertEqual(self.env['hr.leave'].search_count([('employee_id', '=', self.employee_hrmanager_id)]), 2)
+
+        result = import_rows([rows[1]])
+        self.assertEqual(len(result['messages']), 1)
+        self.assertRegex(result['messages'][0]['message'], r"unapprove it first \(Bastien HrManager: .*\)\.\nTo import it as a new time off request")
+
+    def test_unavailability_of_overlapping_absences_on_durations(self):
+        """ Two absences overlapping (here forced, the overlap check is skipped) share one leave
+        interval: on a schedule told in durations, the Gantt unavailability adjusts each of them. """
+        monday = date(2026, 11, 2)
+        tuesday, wednesday, thursday = (monday + timedelta(days=day) for day in range(1, 4))
+
+        # Create an employee with a duration-based working schedule.
+        calendar = self.env['resource.calendar'].create({
+            'name': 'Duration-based 40h/week',
+            'attendance_ids': [
+                Command.create({'dayofweek': str(day), 'duration_hours': 8})
+                for day in range(5)
+            ],
+        })
+        employee = self.env['hr.employee'].create({
+            'name': 'Employee',
+            'tz': 'UTC',
+            'resource_calendar_id': calendar.id,
+            'contract_date_start': monday - timedelta(weeks=1),
+        })
+
+        # Create two overlapping leaves: Leave A (Monday to Wednesday)
+        # and Leave B (Tuesday to Thursday).
+        leaves = self.env['hr.leave'].with_context(leave_skip_date_check=True).create([{
+            'name': name,
+            'employee_id': employee.id,
+            'work_entry_type_id': leave_type.id,
+            'request_date_from': date_from,
+            'request_date_to': date_to,
+        } for name, leave_type, date_from, date_to in (
+            ('Leave A', self.holidays_type_1, monday, wednesday),
+            ('Leave B', self.holidays_type_half, tuesday, thursday),
+        )])
+
+        # Approve both leaves while skipping the overlap check.
+        leaves.filtered(lambda leave: leave.state != 'validate').with_context(leave_skip_date_check=True).action_approve()
+        self.assertEqual(leaves.mapped('state'), ['validate', 'validate'])
+
+        # Calculate employee unavailability -> Monday(00:00) to next Monday(00:00)
+        # Both leaves overlap, so each leave must still be adjusted using its own dates.
+        start = datetime.combine(monday, datetime.min.time(), UTC)
+        stop = start + timedelta(weeks=1)
+
+        # employee and user both in UTC: no timezone shift in the result
+        unavailabilities = employee.with_context(tz='UTC')._get_employee_unavailable_intervals(start, stop)
+
+        end_of_thursday = datetime.combine(thursday + timedelta(days=1), datetime.min.time(), UTC)
+        # Monday to Thursday: the two leaves
+        # Saturday and Sunday: no work
+        self.assertEqual(unavailabilities[employee.id], [
+            {'start': start, 'stop': end_of_thursday},
+            {'start': end_of_thursday + timedelta(days=1), 'stop': stop},
+        ])

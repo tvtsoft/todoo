@@ -74,7 +74,8 @@ class StockRule(models.Model):
 
     def _filter_warehouse_routes(self, product, warehouses, route):
         if any(rule.action == 'manufacture' for rule in route.rule_ids):
-            if any(bom.type == 'normal' for bom in product.sudo().bom_ids):
+            boms = product.sudo().bom_ids.filtered(lambda bom: not bom.company_id or bom.company_id in warehouses.company_id)
+            if any(bom.type == 'normal' for bom in boms):
                 return super()._filter_warehouse_routes(product, warehouses, route)
             return False
         return super()._filter_warehouse_routes(product, warehouses, route)
@@ -248,7 +249,7 @@ class StockRule(models.Model):
 
     def _push_prepare_move_copy_values(self, move_to_copy):
         new_move_vals = super()._push_prepare_move_copy_values(move_to_copy)
-        new_move_vals['production_group_id'] = move_to_copy.production_group_id.id
+        new_move_vals['production_group_id'] = move_to_copy.production_group_id.id if move_to_copy.production_id else False
         new_move_vals['production_id'] = False
         return new_move_vals
 

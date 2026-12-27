@@ -1,18 +1,17 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
-import re
-
-from markupsafe import Markup
 import ast
 import logging
-import werkzeug
-
-from odoo import api, fields, Command, models, _
-from odoo.exceptions import AccessError, RedirectWarning, UserError, ValidationError
-from odoo.tools import clean_context, email_normalize, float_repr, float_round, is_html_empty, format_amount, format_date
-from odoo.fields import Domain
+import re
 from datetime import timedelta
 
+import werkzeug
+from markupsafe import Markup
+
+from odoo import Command, _, api, fields, models
+from odoo.exceptions import AccessError, RedirectWarning, UserError, ValidationError
+from odoo.fields import Domain
+from odoo.tools import clean_context, email_normalize, float_repr, float_round, format_amount, format_date, is_html_empty
 
 _logger = logging.getLogger(__name__)
 
@@ -53,7 +52,11 @@ class HrExpense(models.Model):
     def _default_employee_id(self):
         employee = self.env.user.employee_id
         if not employee and not self.env.user.has_group('hr_expense.group_hr_expense_team_approver'):
-            raise ValidationError(_('The current user has no related employee. Please, create one.'))
+            raise ValidationError(_(
+                "The current user has no related employee. "
+                "Please, create one in %(company)s, or switch to a company where they have one.",
+                company=self.env.company.name,
+            ))
         return employee
 
     name = fields.Char(
@@ -80,7 +83,7 @@ class HrExpense(models.Model):
     )
     manager_id = fields.Many2one(
         comodel_name='res.users',
-        string="Manager",
+        string="Approver",
         compute='_compute_from_employee_id', store=True,
         domain=lambda self: [('share', '=', False), '|', ('employee_id.expense_manager_id', 'in', self.env.user.id), ('all_group_ids', 'in', self.env.ref('hr_expense.group_hr_expense_team_approver').ids)],
         copy=False,
@@ -262,7 +265,7 @@ class HrExpense(models.Model):
                  - When no bill exists, the payment will be recorded directly on the expense account, as usual.
             """
     )
-
+    # Will be removed in master, no longer used
     existing_bill_id = fields.Many2one(
         string="Existing Bill",
         comodel_name='account.move',
@@ -284,12 +287,13 @@ class HrExpense(models.Model):
         copy=False,
         index='btree_not_null',
     )
+    account_move_state = fields.Selection(related='account_move_id.state', string="Journal Entry Status")
     payment_mode = fields.Selection(
         selection=[
-            ('own_account', "Employee (Through a Purchase Receipt)"),
-            ('company_account', "None (Paid by Company)")
+            ('own_account', "Employee"),
+            ('company_account', "Company Card")
         ],
-        string="Reimbursement",
+        string="Paid by",
         default='own_account',
         required=True,
         tracking=True,
@@ -361,14 +365,6 @@ class HrExpense(models.Model):
             if len(expense.account_move_id.origin_payment_id.expense_ids) > 1:
                 raise ValidationError(_("Only one expense can be linked to a particular payment"))
 
-    @api.constrains('existing_bill_id')
-    def _check_existing_bill_is_set(self):
-        # case where an expense has an existing bill, but it's not filled in. We cannot add this condition
-        # in can_approve as can_approve is used at submission (see action_submit)
-        for expense in self:
-            if not expense.existing_bill_id and expense.has_existing_bill and expense.state not in ['draft', 'submitted', 'refused']:
-                raise ValidationError(self.env._("The existing bill must be set."))
-
     # --------------------------------------------
     # Compute methods
     # --------------------------------------------
@@ -386,7 +382,7 @@ class HrExpense(models.Model):
             expense.is_own_expense = expense.employee_id.user_id == self.env.user
 
     @api.depends_context('uid')
-    @api.depends('employee_id', 'manager_id', 'state')
+    @api.depends('employee_id', 'manager_id', 'state', 'account_move_state')
     def _compute_is_editable(self):
         is_hr_admin = (
             self.env.user.has_group('hr_expense.group_hr_expense_manager')
@@ -409,13 +405,17 @@ class HrExpense(models.Model):
         for expense in self:
             if (
                 not expense.company_id
-                or (expense.state not in {'draft', 'submitted', 'approved'} and not self.env.su)
+                or (
+                    (expense.state not in {'draft', 'submitted', 'approved'} or expense.account_move_state == 'posted')
+                    and not self.env.su
+                )
             ):
                 # When emptying the required company_id field, onchanges are triggered.
                 # To avoid recomputing the interface without a company (which could
                 # temporarily make fields editable), we do not recompute anything and wait
                 # for a proper company to be set. The interface is also made not editable
-                # when the state is not draft/submitted/approved and the user is not a superuser.
+                # when the state is not draft/submitted/approved or the journal entry is posted,
+                # and the user is not a superuser.
                 expense.is_editable = False
                 continue
 
@@ -425,8 +425,9 @@ class HrExpense(models.Model):
                 continue
 
             employee = expense.employee_id
-            if expense.is_own_expense and expense.state == 'draft':
-                # Anyone can edit their own draft expense
+            if (expense.is_own_expense or not employee) and expense.state == 'draft':
+                # Anyone can edit their own draft expense, or a new one without employee yet
+                # (e.g. the user has no employee in the current company)
                 expense.is_editable = True
                 continue
 
@@ -461,37 +462,29 @@ class HrExpense(models.Model):
         for expense in self:
             expense.name = expense.name or expense.product_id.display_name
 
+    def _get_default_currency_rate(self, date_today):
+        self.ensure_one()
+        company_currency = self.company_currency_id or self.env.company.currency_id
+        return self.env['res.currency']._get_conversion_rate(
+            from_currency=self.currency_id or company_currency,
+            to_currency=company_currency,
+            company=self.company_id,
+            date=self.date or date_today,
+        )
+
     def _set_expense_currency_rate(self, date_today):
         for expense in self:
-            company_currency = expense.company_currency_id or self.env.company.currency_id
-            expense.currency_rate = expense.env['res.currency']._get_conversion_rate(
-                from_currency=expense.currency_id or company_currency,
-                to_currency=company_currency,
-                company=expense.company_id,
-                date=expense.date or date_today,
-            )
+            expense.currency_rate = expense._get_default_currency_rate(date_today)
 
-    @api.depends('currency_id', 'total_amount_currency', 'date')
+    @api.depends('currency_id', 'company_currency_id', 'date', 'total_amount', 'total_amount_currency')
     def _compute_currency_rate(self):
-        """
-            We want the default odoo rate when the following change:
-            - the currency of the expense
-            - the total amount in foreign currency
-            - the date of the expense
-            this will cause the rate to be recomputed twice with possible changes but we don't have the required fields
-            to store the override state in stable
-        """
         date_today = fields.Date.context_today(self)
         for expense in self:
             if expense.is_multiple_currency:
-                if (
-                        expense.currency_id != expense._origin.currency_id
-                        or expense.total_amount_currency != expense._origin.total_amount_currency
-                        or expense.date != expense._origin.date
-                ):
-                    expense._set_expense_currency_rate(date_today=date_today)
+                if expense.total_amount_currency:
+                    expense.currency_rate = expense.total_amount / expense.total_amount_currency
                 else:
-                    expense.currency_rate = expense.total_amount / expense.total_amount_currency if expense.total_amount_currency else 1.0
+                    expense._set_expense_currency_rate(date_today=date_today)
             else:  # Mono-currency case computation shortcut, no need for the label if there is no conversion
                 expense.currency_rate = 1.0
                 expense.label_currency_rate = False
@@ -529,12 +522,14 @@ class HrExpense(models.Model):
         Compute the states of the expense as such (priority is given to the last matching state of the list):
             - draft: By default
             - submitted: When the approval_state is 'submitted'
-            - approved: When the approval_state is 'approved' or the linked move state is 'draft'
+            - approved: When the approval_state is 'approved', the linked move state is 'draft',
+                        or the move of an expense paid by the employee is 'posted' but not paid yet
             - refused: When the approval_state is 'refused'
             - paid: When it is a company paid expense or the move state is neither 'draft' nor 'posted'
             - in_payment (or paid): When the move state is 'posted' and it's 'payment_state' is 'in_payment' or 'paid'
                                     or ('partial' and there is a residual amount)
-            - posted: When the linked move state is 'posted' and it's 'payment_state' is 'not_paid'
+            - posted: When the linked move state is 'posted' and its 'payment_state' is 'not_paid',
+                      for expenses paid by the employee through a payslip (enterprise)
         """
         for expense in self:
             move = expense.account_move_id
@@ -547,10 +542,11 @@ class HrExpense(models.Model):
                     expense.state = 'paid'
                 elif move.state == 'draft':
                     expense.state = 'approved'
-                elif expense.existing_bill_id:
+                elif expense.has_existing_bill:
                     expense.state = 'paid' if move.origin_payment_id.state == 'reconciled' else self.env['account.move']._get_invoice_in_payment_state()
                 elif move.payment_state == 'not_paid':
-                    expense.state = 'posted'
+                    # For the employee, the posting of the entry changes nothing, the expense is still waiting to be reimbursed
+                    expense.state = 'approved' if expense.payment_mode == 'own_account' else 'posted'
                 elif (
                         move.payment_state == 'in_payment'
                         or (move.payment_state == 'partial' and not expense.company_currency_id.is_zero(expense.amount_residual))
@@ -564,8 +560,12 @@ class HrExpense(models.Model):
     @api.depends('employee_id', 'employee_id.department_id')
     def _compute_from_employee_id(self):
         for expense in self:
-            expense.department_id = expense.employee_id.department_id
-            expense.manager_id = expense._get_default_responsible_for_approval()
+            if expense.state not in {'draft', 'submitted'}:
+                expense.department_id = expense.department_id
+                expense.manager_id = expense.manager_id
+            else:
+                expense.department_id = expense.employee_id.department_id
+                expense.manager_id = expense._get_default_responsible_for_approval()
 
     @api.depends('quantity', 'price_unit', 'tax_ids')
     def _compute_total_amount_currency(self):
@@ -584,7 +584,7 @@ class HrExpense(models.Model):
                     "Uh-oh! You can’t edit this expense.\n\n"
                     "Reach out to the administrators, flash your best smile, and see if they'll grant you the magical access you seek."
                 ))
-            expense.price_unit = (expense.total_amount / expense.quantity) if expense.quantity != 0 else 0.
+            expense.price_unit = expense.total_amount / (expense.quantity or 1)
 
     @api.depends(
         'date',
@@ -608,8 +608,22 @@ class HrExpense(models.Model):
                 continue
 
             if expense.is_multiple_currency:
+                # We want the default odoo rate when the following change:
+                # - the currency of the expense
+                # - the total amount in foreign currency
+                # - the date of the expense
+                # - the company of the expense
+                # otherwise total_amount is kept
+                if (
+                        expense.currency_id == expense._origin.currency_id
+                        and expense.total_amount_currency == expense._origin.total_amount_currency
+                        and expense.date == expense._origin.date
+                        and expense.company_id == expense._origin.company_id
+                ):
+                    expense.total_amount = expense._origin.total_amount
+                    continue
                 base_line = expense._prepare_base_line_for_taxes_computation(
-                    price_unit=expense.total_amount_currency * expense.currency_rate,
+                    price_unit=expense.total_amount_currency * expense._get_default_currency_rate(fields.Date.context_today(expense)),
                     quantity=1.0,
                     currency_id=expense.company_currency_id,
                     rate=1.0,
@@ -686,7 +700,7 @@ class HrExpense(models.Model):
     def _compute_expense_job_position_limit_amount_currency(self):
         for expense in self:
             expense.expense_job_position_limit_amount_currency = (
-                expense.currency_id.round(expense.expense_job_position_limit_amount / expense.currency_rate)
+                (expense.currency_id or expense.company_currency_id).round(expense.expense_job_position_limit_amount / expense.currency_rate)
                 if expense.currency_rate
                 else 0
             )
@@ -810,7 +824,7 @@ class HrExpense(models.Model):
                     company=expense.company_id,
                 )[product_id.id]
             else:
-                expense.price_unit = expense.company_currency_id.round(expense.total_amount / expense.quantity) if expense.quantity else 0.
+                expense.price_unit = expense.company_currency_id.round(expense.total_amount / (expense.quantity or 1))
 
     @api.depends('selectable_payment_method_line_ids')
     def _compute_payment_method_line_id(self):
@@ -829,13 +843,16 @@ class HrExpense(models.Model):
                     *self.env['account.journal']._check_company_domain(expense.company_id),
                     ('payment_type', '=', 'outbound'),
                     ('journal_id.active', '=', True),
+                    ('payment_method_id.code', 'in', ['manual', 'check_printing']),  # 'check_printing' comes from account_check_printing (not a dependency)
                 ])
 
+    # Will be removed in master, no longer used
     @api.onchange('has_existing_bill')
     def _onchange_has_existing_bill(self):
         if not self.has_existing_bill:
             self.existing_bill_id = False
 
+    # Will be removed in master, no longer used
     @api.onchange('existing_bill_id')
     def _onchange_existing_bill_id(self):
         if self.existing_bill_id:
@@ -966,13 +983,13 @@ class HrExpense(models.Model):
             )
 
     @api.depends_context('uid')
-    @api.depends('state')
+    @api.depends('state', 'account_move_state')
     def _compute_can_edit_account(self):
         if not self.env.user.has_group('account.group_account_invoice'):
             self.can_edit_account = False
         else:
             for expense in self:
-                expense.can_edit_account = expense.state == 'approved'
+                expense.can_edit_account = expense.state == 'approved' and expense.account_move_state != 'posted'
 
     @api.depends_context('uid')
     @api.depends('employee_id')
@@ -1002,10 +1019,12 @@ class HrExpense(models.Model):
                 raise UserError(_('You cannot delete a posted or approved expense.'))
 
     def write(self, vals):
-
         changed_fields_set = set(vals)
         if {'is_editable', 'can_approve', 'can_refuse'} & changed_fields_set:
             raise UserError(self.env._("You cannot edit the security fields of an expense manually"))
+
+        if not self.env.su and 'account_move_id' in vals:
+            raise AccessError(self.env._("You cannot edit the security fields of an expense manually"))
 
         if not self.env.su and (readonly_expenses := self.filtered(lambda e: not e.is_editable)):
             is_unauthorised_edit = {'tax_ids', 'manager_id'} & changed_fields_set or (
@@ -1035,6 +1054,8 @@ class HrExpense(models.Model):
     @api.model_create_multi
     def create(self, vals_list):
         expenses = super().create(vals_list)
+        if not self.env.su and expenses.filtered('account_move_id'):
+            raise AccessError(_("You cannot edit the security fields of an expense manually"))
         expenses.update_activities_and_mails()
         return expenses
 
@@ -1398,6 +1419,8 @@ class HrExpense(models.Model):
         for expense in self:
             if user.employee_id != expense.employee_id and not expense.can_approve:
                 raise UserError(_("You do not have the required permission to submit this expense."))
+            if expense.state != 'draft':
+                raise UserError(self.env._("You can not submit an expense that's not in 'draft' state."))
             if not expense.manager_id:
                 expense.sudo().manager_id = expense._get_default_responsible_for_approval()
         expenses_autovalidated = self.filtered(lambda expense: expense._can_be_autovalidated())
@@ -1409,11 +1432,7 @@ class HrExpense(models.Model):
     def _can_be_autovalidated(self):
         """ Check whether the given expenses can be auto-validated (no approver) """
         self.ensure_one()
-        has_rights = (not self.manager_id and not self.employee_id.expense_manager_id) or self.manager_id == self.employee_id.user_id
-        # In case the expense is linked to an existing bill, the existing_bill_id must be set to be autovalidated
-        # If it's not linked to an existing bill, then the field is not required
-        existing_bill_is_set = self.existing_bill_id or not self.has_existing_bill
-        return has_rights and existing_bill_is_set
+        return (not self.manager_id and not self.employee_id.expense_manager_id) or self.manager_id == self.employee_id.user_id
 
     def action_approve(self):
         """ Approve an expense, pops a wizard if a duplicated expense is found to confirm they are all valid expenses """
@@ -1428,6 +1447,8 @@ class HrExpense(models.Model):
     def action_refuse(self):
         """ Refuse an expense with a reason """
         self._check_can_refuse()
+        if any(expense.state not in ['submitted', 'approved'] for expense in self):
+            raise UserError(self.env._("All expenses must be in Submitted or Approved state to perform this action."))
         refuse_wizard = self.env["ir.actions.act_window"]._for_xml_id('hr_expense.hr_expense_refuse_wizard_action')
         refuse_wizard['context'] = dict(ast.literal_eval(refuse_wizard['context']), default_expense_ids=self.ids)
         return refuse_wizard
@@ -1445,11 +1466,13 @@ class HrExpense(models.Model):
         moves_sudo = self.sudo().account_move_id
         draft_moves_sudo = moves_sudo.filtered(lambda m: m.state == 'draft')
         non_draft_moves_sudo = moves_sudo - draft_moves_sudo
+        debt_transfer_moves_sudo = self._get_debt_transfer_moves().sudo()
         non_draft_moves_sudo._reverse_moves(
             default_values_list=[{'invoice_date': fields.Date.context_today(move_sudo)} for move_sudo in non_draft_moves_sudo],
             cancel=True
         )
-        draft_moves_sudo.unlink()
+        draft_moves_sudo._unlink_or_reverse()
+        debt_transfer_moves_sudo._reverse_moves(cancel=True)
         self._do_reset_approval()
 
     def action_cap_reimbursement_to_policy(self):
@@ -1550,7 +1573,7 @@ class HrExpense(models.Model):
 
     @api.model
     def get_expense_dashboard(self, domain=None):
-        expense_state = {
+        expense_filters = {
             'draft': {
                 'description': _("To Submit"),
                 'amount': 0.0,
@@ -1561,18 +1584,18 @@ class HrExpense(models.Model):
                 'amount': 0.0,
                 'currency': self.env.company.currency_id.id,
             },
-            'approved': {
+            'to_pay': {
                 'description': _("Waiting Reimbursement"),
                 'amount': 0.0,
                 'currency': self.env.company.currency_id.id,
             }
         }
         if not self.env.user.employee_ids:
-            return expense_state
+            return expense_filters
         # Counting the expenses to display in the dashboard:
         # - To Submit: contains the expenses paid either by the employee or by the company, and that are draft or reported
         # - Waiting approval: contains expenses paid by the employee or paid by the company, and that have been submitted but still need to be approved/refused
-        # - To be reimbursed: contains ONLY expenses paid by the employee that are approved or posted, the payment has not yet been made
+        # - Waiting Reimbursement: contains ONLY expenses paid by the employee that are approved or posted, the payment has not yet been made
         base_domain = [
             ('employee_id', 'child_of', self.env.user.employee_ids.ids),
             '|', ('state', 'in', ('draft', 'submitted')),
@@ -1583,8 +1606,11 @@ class HrExpense(models.Model):
 
         fetched_expenses = self._read_group(base_domain, ['state'], ['total_amount:sum'])
         for state, total_amount_sum in fetched_expenses:
-            expense_state['approved' if state == 'posted' else state]['amount'] += total_amount_sum
-        return expense_state
+            if state in ('approved', 'posted'):
+                expense_filters['to_pay']['amount'] += total_amount_sum
+            else:
+                expense_filters[state]['amount'] += total_amount_sum
+        return expense_filters
 
     def action_approve_duplicates(self):
         root = self.env['ir.model.data']._xmlid_to_res_id("base.partner_root")
@@ -1596,7 +1622,7 @@ class HrExpense(models.Model):
 
     def action_split_wizard(self):
         self.ensure_one()
-        if self.filtered(lambda expense: expense.state in {'posted', 'paid', 'in_payment'}):
+        if self.filtered(lambda expense: expense.state in {'posted', 'paid', 'in_payment'} or expense.account_move_state == 'posted'):
             raise UserError(_("You cannot split an expense that is already posted."))
         if not self.is_editable:
             raise UserError(_("You do not have the rights to edit this expense."))
@@ -1718,9 +1744,6 @@ class HrExpense(models.Model):
 
     def _do_approve(self):
         expenses_to_approve = self.filtered(lambda s: s.state in {'submitted', 'draft'})
-        if any(expense.has_existing_bill and not expense.existing_bill_id for expense in expenses_to_approve):
-            raise UserError(self.env._("The existing bill must be set."))
-
         for expense in expenses_to_approve:
             expense.write({
                 'approval_state': 'approved',
@@ -1786,6 +1809,7 @@ class HrExpense(models.Model):
                     # that voids the company_currency_id of the lines
                     'journal_id': move.journal_id.id,
                 })
+                move._message_set_main_attachment_id(move.attachment_ids, force=True, filter_xml=False)
 
                 expense = move.expense_ids
                 if expense.existing_bill_id:
@@ -1793,7 +1817,7 @@ class HrExpense(models.Model):
 
         if employee_expenses:
             # Creation of the account moves for the employee paid expenses.
-            existing_bill_expenses = employee_expenses.filtered('existing_bill_id')
+            existing_bill_expenses = employee_expenses.filtered('has_existing_bill')
             existing_bill_expenses._create_entry_for_expense_with_linked_bill()
 
             no_bill_expenses = employee_expenses - existing_bill_expenses
@@ -1820,7 +1844,9 @@ class HrExpense(models.Model):
             raise UserError(_("You cannot cancel an expense linked to a journal entry"))
 
         if draft_moves_sudo:
-            draft_moves_sudo.unlink()  # Else we have lingering moves
+            debt_transfer_moves_sudo = self._get_debt_transfer_moves().sudo()
+            draft_moves_sudo._unlink_or_reverse()  # Else we have lingering moves
+            debt_transfer_moves_sudo._reverse_moves(cancel=True)
 
         self.approval_state = 'refused'
         subtype_id = self.env['ir.model.data']._xmlid_to_res_id('mail.mt_comment')
@@ -1831,6 +1857,14 @@ class HrExpense(models.Model):
                 render_values={'reason': reason, 'name': expense.name},
             )
         self.update_activities_and_mails()
+
+    def _get_debt_transfer_moves(self):
+        """ Return the debt transfer entries of the expenses paid by the employee whose bill is sent separately.
+        They are posted when the expense is approved and only linked to its payment entry by their reconciliation.
+        """
+        return self.sudo().filtered(
+            lambda expense: expense.payment_mode == 'own_account' and expense.has_existing_bill,
+        ).account_move_id._get_reconciled_amls().move_id.with_env(self.env)
 
     def _get_split_values(self):
         self.ensure_one()
@@ -2070,7 +2104,7 @@ class HrExpense(models.Model):
             # reconcile payment move with debt transfer entry move
             payment_move_payable_lines = payment_move_sudo.line_ids.filtered(lambda l: l.account_type == 'liability_payable')
             transfer_move_payable_lines = debt_transfer_move_sudo.line_ids.filtered(
-                lambda l: l.account_type == 'liability_payable' and l.partner_id == expense.employee_id.user_id.partner_id
+                lambda l: l.account_type == 'liability_payable' and l.partner_id == expense.employee_id.work_contact_id
             )
             if payment_move_payable_lines and transfer_move_payable_lines:
                 (payment_move_payable_lines + transfer_move_payable_lines).reconcile()
@@ -2091,7 +2125,7 @@ class HrExpense(models.Model):
         - 1 move for the debt transfer -> MISC (Debt transfer entry)
         """
         self.ensure_one()
-        employee_partner = self.employee_id.user_id.partner_id
+        employee_partner = self.employee_id.work_contact_id
 
         # DEBT TRANSFER ENTRY LINES
         move_lines = [
@@ -2138,6 +2172,10 @@ class HrExpense(models.Model):
             'currency_id': self.currency_id.id,
             'payment_method_line_id': self.payment_method_line_id.id,
             'company_id': self.company_id.id,
+            'attachment_ids': [
+                Command.create(attachment.copy_data({'res_model': 'account.payment', 'res_id': False, 'raw': attachment.raw})[0])
+                for attachment in self.attachment_ids
+            ],
         }
 
         # PAYMENT MOVE LINES
@@ -2170,8 +2208,7 @@ class HrExpense(models.Model):
             'ref': self.name,
             'move_type': 'entry',
             'partner_id': employee_partner.id,
-            'journal_id': self.env['account.journal'].search(
-                [('type', '=', 'bank'), ('company_id', '=', self.env.company.id)], limit=1).id,
+            'journal_id': self.payment_method_line_id.journal_id.id,
             'commercial_partner_id': employee_partner.id,
             'currency_id': self.currency_id.id,
             'company_id': self.company_id.id,

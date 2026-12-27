@@ -6,8 +6,8 @@ msgid ""
 msgstr ""
 "Project-Id-Version: Odoo Server 20.0\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-09-25 17:38+0000\n"
-"PO-Revision-Date: 2026-09-25 17:38+0000\n"
+"POT-Creation-Date: 2026-12-25 17:37+0000\n"
+"PO-Revision-Date: 2026-12-25 17:37+0000\n"
 "Last-Translator: \n"
 "Language-Team: \n"
 "MIME-Version: 1.0\n"
@@ -1311,6 +1311,7 @@ msgstr ""
 #. module: product
 #. odoo-python
 #: code:addons/product/models/res_company.py:0
+#: code:addons/product/models/res_partner.py:0
 msgid "Default"
 msgstr ""
 
@@ -3785,6 +3786,12 @@ msgid "Sony"
 msgstr ""
 
 #. module: product
+#. odoo-python
+#: code:addons/product/report/product_pricelist_report.py:0
+msgid "Sorry, you are not allowed to access this document."
+msgstr ""
+
+#. module: product
 #: model:ir.model.fields,help:product.field_product_pricelist_item__categ_id
 msgid ""
 "Specify a product category if this rule only applies to products belonging "
@@ -4111,6 +4118,15 @@ msgstr ""
 #. odoo-python
 #: code:addons/product/models/product_template.py:0
 msgid "There are no remaining possible combination."
+msgstr ""
+
+#. module: product
+#. odoo-python
+#: code:addons/product/models/product_attribute.py:0
+msgid ""
+"This attribute was already used on products. Changing its Variants Creation "
+"Mode can lead to unexpected behaviors on these products, consider creating a"
+" new attribute instead."
 msgstr ""
 
 #. module: product
@@ -4610,6 +4626,12 @@ msgstr ""
 #: model:ir.model.fields,field_description:product.field_product_product__volume_uom_name
 #: model:ir.model.fields,field_description:product.field_product_template__volume_uom_name
 msgid "Volume unit of measure label"
+msgstr ""
+
+#. module: product
+#. odoo-python
+#: code:addons/product/models/product_attribute.py:0
+msgid "Warning"
 msgstr ""
 
 #. module: product
@@ -5254,12 +5276,6 @@ msgid ""
 "^PW457\n"
 "^LL254\n"
 "^FO0,13^A0N,30^FB457,1,0,C^FH^FD"
-msgstr ""
-
-#. module: product
-#. odoo-python
-#: code:addons/product/models/product_attribute.py:0
-msgid "attribute_id"
 msgstr ""
 
 #. module: product

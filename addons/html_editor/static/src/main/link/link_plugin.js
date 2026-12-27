@@ -13,6 +13,7 @@ import {
     isProtected,
     isProtecting,
     isVisible,
+    isVisibleTextNode,
     isZwnbsp,
     isContentEditable,
     ICON_SELECTOR,
@@ -211,6 +212,7 @@ export class LinkPlugin extends Plugin {
         "baseContainer",
         "feff",
         "delete",
+        "format",
     ];
     static defaultConfig = {
         allowStripDomain: true,
@@ -330,6 +332,7 @@ export class LinkPlugin extends Plugin {
             '[data-bs-toggle="tab"]',
             '[data-bs-toggle="collapse"]',
             '[data-bs-toggle="dropdown"]',
+            "[data-bs-slide]",
             ".dropdown-item",
             "[data-oe-model]",
             ":has(>[data-oe-model])",
@@ -345,29 +348,6 @@ export class LinkPlugin extends Plugin {
                 return false;
             }
         },
-        // When the selection fully covers a link, we consider that the link is selected.
-        is_node_fully_selected_predicates: (node, selection) => {
-            if (
-                node.nodeName === "A" &&
-                cleanZWChars(selection.toString()) === cleanZWChars(node.innerText)
-            ) {
-                return true;
-            }
-        },
-
-        formattable_node_providers: (node, { formatSpec }) => {
-            // Links often have styles applied to them by css which can only be
-            // overriden by applying the style to the link itself.
-            const closestLink = closestElement(node, "A");
-            if (
-                closestLink &&
-                formatSpec.addNeutralStyle &&
-                this.dependencies.selection.areNodeContentsFullySelected(closestLink)
-            ) {
-                return closestLink;
-            }
-        },
-
         /** Handlers */
         on_beforeinput_handlers: [
             withSequence(5, this.onBeforeInputPrepareConvertToLink.bind(this)),
@@ -392,6 +372,7 @@ export class LinkPlugin extends Plugin {
         insert_line_break_element_overrides: this.handleInsertLineBreak.bind(this),
         delete_image_overrides: this.deleteImageLink.bind(this),
         delete_backward_overrides: withSequence(15, this.handleDeleteBackward.bind(this)),
+        delete_forward_overrides: withSequence(15, this.handleDeleteForward.bind(this)),
         double_click_overrides: this.doubleClickLinkOverrides.bind(this),
         triple_click_overrides: this.tripleClickButtonOverrides.bind(this),
 
@@ -427,9 +408,11 @@ export class LinkPlugin extends Plugin {
                 const clickedInsideNonEditableLink =
                     !linkEl.isContentEditable &&
                     !isContentEditable(closestElement(selection.anchorNode));
+                const selectionEntirelyInLink =
+                    linkEl.contains(selection.anchorNode) && linkEl.contains(selection.focusNode);
                 if (ev.ctrlKey || ev.metaKey) {
                     window.open(linkEl.href, "_blank");
-                } else if (clickedInsideNonEditableLink) {
+                } else if (clickedInsideNonEditableLink && !selectionEntirelyInLink) {
                     this.dependencies.selection.setSelection({
                         anchorNode: linkEl,
                         anchorOffset: 0,
@@ -439,6 +422,8 @@ export class LinkPlugin extends Plugin {
             }
         });
         this.addDomListener(this.editable, "pointerdown", (ev) => {
+            this.isPointerDown = true;
+            this.outsideLinkFeff = null;
             const clickedEl = this.document.elementFromPoint(ev.clientX, ev.clientY);
             if (!clickedEl || !isContentEditable(clickedEl)) {
                 return;
@@ -460,10 +445,8 @@ export class LinkPlugin extends Plugin {
                 const isFirstFeff = !caretPosition.offsetNode.previousSibling;
                 if (isFirstFeff && caretPosition.offset === 0) {
                     ev.preventDefault();
-                    this.dependencies.selection.setSelection({
-                        anchorNode: clickedEl,
-                        anchorOffset: 1,
-                    });
+                    const [anchorNode, anchorOffset] = rightPos(caretPosition.offsetNode);
+                    this.dependencies.selection.setSelection({ anchorNode, anchorOffset });
                     this.dependencies.selection.focusEditable();
                 }
             } else if (!clickedEl.closest("a") && link) {
@@ -474,15 +457,35 @@ export class LinkPlugin extends Plugin {
                         ? link.nextSibling
                         : link.previousSibling;
                 if (anchorFeff && isZwnbsp(anchorFeff)) {
-                    ev.preventDefault();
-                    this.dependencies.selection.setSelection({
-                        anchorNode: anchorFeff,
-                        anchorOffset: 1,
-                    });
-                    this.dependencies.selection.focusEditable();
+                    // Don't prevent the event, as it would also prevent the
+                    // native drag selection. Let the browser place the caret
+                    // (inside the link) and move it outside on pointerup if
+                    // nothing got selected.
+                    this.outsideLinkFeff = anchorFeff;
                 }
             }
         });
+        const onPointerUp = () => {
+            if (!this.isPointerDown) {
+                return;
+            }
+            const selection = this.dependencies.selection.getEditableSelection();
+            if (selection.isCollapsed && this.outsideLinkFeff?.isConnected) {
+                this.dependencies.selection.setSelection({
+                    anchorNode: this.outsideLinkFeff,
+                    anchorOffset: 1,
+                });
+                this.dependencies.selection.focusEditable();
+            }
+            this.outsideLinkFeff = null;
+            this.isPointerDown = false;
+            // The link tools are not updated while the pointer is down.
+            this.handleSelectionChange(this.dependencies.selection.getSelectionData());
+        };
+        // Capture, so the caret is moved outside the link before other
+        // pointerup listeners update the UI from the selection.
+        this.addDomListener(this.document, "pointerup", onPointerUp, { capture: true });
+        this.addDomListener(this.document, "pointercancel", onPointerUp, { capture: true });
         this.addDomListener(this.editable, "auxclick", (ev) => {
             if (ev.button === 1) {
                 const link = closestElement(ev.target, "a");
@@ -568,6 +571,7 @@ export class LinkPlugin extends Plugin {
         } else {
             link = this.createLink(url, label);
             this.dependencies.dom.insert(link);
+            this.dependencies.format.distributeFormats(link);
         }
         this.dependencies.history.commit();
         const linkParent = link.parentElement;
@@ -592,8 +596,7 @@ export class LinkPlugin extends Plugin {
                     "on_will_paste_handlers",
                     this.dependencies.selection.getEditableSelection()
                 );
-                this.dependencies.dom.insert(this.createLink(url, text));
-                this.dependencies.history.commit();
+                this.insertLink(url, text);
             },
         };
         return pasteAsURLCommand;
@@ -732,7 +735,16 @@ export class LinkPlugin extends Plugin {
                 this.linkInDocument.parentElement.isContentEditable &&
                 !this.dependencies.delete.isUnremovable(this.linkInDocument),
             canUpload: this.config.allowFile,
-            onUpload: this.config.onAttachmentChange,
+            onUpload: (attachment) => {
+                const { id, resId, fieldName } = this.config.getRecordInfo?.() || {};
+                this.services["pending_attachment_service"]?.addPendingAttachments(
+                    id,
+                    [attachment.id],
+                    !resId,
+                    fieldName
+                );
+                this.config.onAttachmentChange?.(attachment);
+            },
             type: this.type || "",
             LinkPopoverState: this.LinkPopoverState,
             showReplaceTitleBanner: this.newlyInsertedLinks.has(linkElement),
@@ -757,10 +769,17 @@ export class LinkPlugin extends Plugin {
                 this.applyAttributes(this.linkInDocument, attributes);
                 if (!isImage) {
                     if (
-                        this.linkInDocument.childElementCount == 0 &&
+                        !this.linkInDocument.querySelector(`img, ${ICON_SELECTOR}`) &&
                         cleanZWChars(this.linkInDocument.textContent) !== label
                     ) {
-                        this.linkInDocument.textContent = label;
+                        // A label in a single text keeps the formats wrapping
+                        // it, any other label replaces the link content.
+                        const textNodes = descendants(this.linkInDocument).filter(
+                            isVisibleTextNode
+                        );
+                        const labelNode =
+                            textNodes.length === 1 ? textNodes[0] : this.linkInDocument;
+                        labelNode.textContent = label;
                         context.cursorsToRestore = null;
                     }
                 }
@@ -802,6 +821,7 @@ export class LinkPlugin extends Plugin {
                             );
                         }
                         this.dependencies.dom.insert(link);
+                        this.dependencies.format.distributeFormats(link);
                     }
                     this.linkInDocument = link;
                 } else if (label) {
@@ -810,6 +830,7 @@ export class LinkPlugin extends Plugin {
                     this.linkInDocument = link;
                     context.cursorsToRestore = null;
                     this.dependencies.dom.insert(link);
+                    this.dependencies.format.distributeFormats(link);
                 }
             }
             if (attachmentId) {
@@ -918,11 +939,11 @@ export class LinkPlugin extends Plugin {
             }
             const { color } = anchorEl.style;
             const childNodes = [...anchorEl.childNodes];
-            if (color && childNodes.every(isPhrasingContent)) {
+            if (color && childNodes.length && childNodes.every(isPhrasingContent)) {
                 anchorEl.style.removeProperty("color");
                 const font =
                     anchorEl.nodeName === "FONT" ? anchorEl : anchorEl.querySelector("font");
-                if (font && cleanZWChars(anchorEl.textContent) === font.textContent) {
+                if (font && cleanZWChars(anchorEl.textContent) === cleanZWChars(font.textContent)) {
                     continue;
                 }
                 const newFont = this.document.createElement("font");
@@ -948,6 +969,10 @@ export class LinkPlugin extends Plugin {
     }
 
     handleSelectionChange(selectionData) {
+        if (this.isPointerDown) {
+            // The selection may still change until the pointer is released.
+            return;
+        }
         const selection = selectionData.editableSelection;
         const anchorNode = this.document.getSelection()?.anchorNode;
         const isSelectionInProtected =
@@ -1421,6 +1446,7 @@ export class LinkPlugin extends Plugin {
                 return () => {
                     textNodeToReplace.splitText(match[0].length); // this will keep the space (that will have been added in the meantime)
                     textNodeToReplace.parentNode.replaceChild(link, textNodeToReplace);
+                    this.dependencies.format.distributeFormats(link);
                     if (link.getAttribute("href") === link.textContent) {
                         this.newlyInsertedLinks.add(link);
                     }
@@ -1496,9 +1522,33 @@ export class LinkPlugin extends Plugin {
             return;
         }
         // Move before inner FEFF of the button.
+        const innerFeff = descendants(previousSibling).findLast(isZwnbsp);
+        if (!innerFeff) {
+            return;
+        }
+        const [anchorNode, anchorOffset] = leftPos(innerFeff);
+        this.dependencies.selection.setSelection({ anchorNode, anchorOffset });
+        return true;
+    }
+
+    handleDeleteForward({ startContainer, startOffset }) {
+        if (
+            startContainer?.nextSibling?.textContent !== "\uFEFF" ||
+            nodeSize(startContainer) !== startOffset
+        ) {
+            return;
+        }
+        const feff = startContainer.nextSibling;
+        if (!feff.nextSibling || feff.nextSibling.nodeName !== "A") {
+            return;
+        }
+        const link = feff.nextSibling;
+        if (!link?.matches(".btn")) {
+            return;
+        }
         this.dependencies.selection.setSelection({
-            anchorNode: startContainer.previousSibling,
-            anchorOffset: startContainer.previousSibling.childNodes.length - 1,
+            anchorNode: link.firstChild,
+            anchorOffset: 1,
         });
         return true;
     }
@@ -1556,6 +1606,14 @@ export class LinkPlugin extends Plugin {
 
             const { anchorNode, focusNode, anchorOffset, focusOffset } =
                 this.dependencies.selection.getEditableSelection();
+            // The label is between the inner FEFFs, which can be in its formats.
+            const innerFeffs = descendants(clickedLink).filter(isZwnbsp);
+            const [labelStartNode, labelStartOffset] = innerFeffs.length
+                ? rightPos(innerFeffs[0])
+                : [clickedLink, 0];
+            const [labelEndNode, labelEndOffset] = innerFeffs.length
+                ? leftPos(innerFeffs.at(-1))
+                : [clickedLink, nodeSize(clickedLink)];
 
             // We reset the word selection of double click to be inside the current clicked link
             // when it spreads over different links. Because it's a word selection, we need to keep
@@ -1564,22 +1622,22 @@ export class LinkPlugin extends Plugin {
                 this.dependencies.selection.setSelection({
                     anchorNode,
                     anchorOffset,
-                    focusNode: clickedLink,
-                    focusOffset: nodeSize(clickedLink) - 1, // -1 to avoid the FEFF char
+                    focusNode: labelEndNode,
+                    focusOffset: labelEndOffset,
                 });
             } else if (!clickedLink.contains(anchorNode) && clickedLink.contains(focusNode)) {
                 this.dependencies.selection.setSelection({
-                    anchorNode: clickedLink,
-                    anchorOffset: 1, // 1 to avoid the FEFF char
+                    anchorNode: labelStartNode,
+                    anchorOffset: labelStartOffset,
                     focusNode,
                     focusOffset,
                 });
             } else if (!clickedLink.contains(anchorNode) && !clickedLink.contains(focusNode)) {
                 this.dependencies.selection.setSelection({
-                    anchorNode: clickedLink,
-                    anchorOffset: 1, // 1 to avoid the FEFF char
-                    focusNode: clickedLink,
-                    focusOffset: nodeSize(clickedLink) - 1, // -1 to avoid the FEFF char
+                    anchorNode: labelStartNode,
+                    anchorOffset: labelStartOffset,
+                    focusNode: labelEndNode,
+                    focusOffset: labelEndOffset,
                 });
             } else {
                 this.dependencies.selection.setSelection({

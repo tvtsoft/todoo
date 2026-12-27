@@ -10,6 +10,7 @@ patch(PosOrder.prototype, {
         this.uiState = {
             ...this.uiState,
             lineChanges: this.uiState.lineChanges || {},
+            forceNextSync: false,
         };
     },
     get unsentLines() {
@@ -37,6 +38,11 @@ patch(PosOrder.prototype, {
             }
             return acc;
         }, {});
+    },
+    get hasGeneralNoteChange() {
+        return (
+            (this.general_customer_note || "") !== (this.uiState.last_general_customer_note || "")
+        );
     },
     get isTakeaway() {
         return this.preset_id?.service_at !== "table" && this.config.use_presets;

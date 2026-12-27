@@ -2,12 +2,14 @@
 
 import re
 from contextlib import contextmanager
+from unittest.mock import patch
 
 from odoo.http.router import root
 from odoo.tests.common import TransactionCase, tagged
 
 from odoo.addons.base.tests.common import TransactionCaseWithUserDemo
 from odoo.addons.http_routing.tests.common import MockRequest
+from odoo.addons.website.tests.common import set_url_code
 
 
 class TestQweb(TransactionCaseWithUserDemo):
@@ -304,6 +306,7 @@ class TestQwebProcessAtt(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        set_url_code(cls.env.ref('base.lang_fr'))
         cls.website = cls.env.ref('base.default_website')
         cls.env['res.lang']._activate_lang('fr_FR')
         cls.website.language_ids = cls.env.ref('base.lang_en') + cls.env.ref('base.lang_fr')
@@ -367,6 +370,28 @@ class TestQwebProcessAtt(TransactionCase):
             self._test_att(request.env, '/en/b', {'href': 'http://test.cdn/b'})
             self._test_att(request.env, '/fr/b', {'href': '/fr/b'})
 
+    def test_process_att_srcset(self):
+        with MockRequest(self.env, website=self.website) as request:
+            self._test_att(
+                request.env,
+                '/a 750w, /b 1080w, /c 1280w',
+                {'srcset': 'http://test.cdn/a 750w, http://test.cdn/b 1080w, /c 1280w', 'loading': 'lazy'},
+                tag='img', attribute='srcset',
+            )
+            self._test_att(
+                request.env,
+                '/a 1x, , /b 2x',
+                {'srcset': 'http://test.cdn/a 1x, http://test.cdn/b 2x', 'loading': 'lazy'},
+                tag='img', attribute='srcset',
+            )
+            data_url = 'data:image/png;base64,AAAA'
+            self._test_att(
+                request.env,
+                data_url,
+                {'srcset': data_url, 'loading': 'lazy'},
+                tag='img', attribute='srcset',
+            )
+
     def test_process_att_no_route(self):
         with MockRequest(self.env, website=self.website, context={'lang': 'fr_FR'}, routing=False) as request:
             # default on multilang=True if route is not /{module}/static/
@@ -383,6 +408,31 @@ class TestQwebProcessAtt(TransactionCase):
             match.reset_calls()
             self._test_att(request.env, '/x?y#z', {'href': '/x?y#z'})
             match.assert_called_with('/x', method='POST', query_args='y')
+
+    def test_process_att_direct_output(self):
+        """ Only the dynamic nodes whose attributes may be modified by the
+        post-processing go through it. """
+        view = self.env['ir.ui.view'].create({'name': 'test', 'type': 'qweb', 'arch': """<t t-name="test">
+            <div t-att-class="'a'" t-att-data-src="'/a'"/>
+            <span t-attf-style="color: {{ 'red' }}"/>
+            <form t-att-action="'/a'"/>
+            <img t-att-alt="'a'"/>
+            <div t-attf-style="background-image: url({{ '/a' }})"/>
+            <div t-attf-class="{{ 'x' }} s_map"/>
+            <link t-att-data-href="'/a'"/>
+        </t>"""})
+        IrQweb = self.registry['ir.qweb']
+        with patch.object(IrQweb, '_post_processing_att', autospec=True, side_effect=IrQweb._post_processing_att) as post_processing, \
+                MockRequest(self.env, website=self.website) as request:
+            html = str(request.env['ir.qweb']._render(view.id))
+        self.assertEqual(
+            [call.args[1] for call in post_processing.call_args_list], ['form', 'img', 'div', 'div', 'link'],
+            "URLs, images, background images and iframe containers are post-processed",
+        )
+        self.assertIn('<div class="a" data-src="/a"></div>', html)
+        self.assertIn('<form action="http://test.cdn/a"></form>', html)
+        self.assertIn('<img alt="a" loading="lazy"/>', html)
+        self.assertIn('url(http://test.cdn/a)', html)
 
 
 @tagged('-at_install', 'post_install')

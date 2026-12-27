@@ -33,6 +33,7 @@ import { describe, expect, test } from "@odoo/hoot";
 import {
     animationFrame,
     press,
+    queryOne,
     queryRect,
     rightClick,
     tick,
@@ -465,7 +466,7 @@ test("receive new needaction messages", async () => {
     await start();
     await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
     await contains(".o-mail-MessagingMenu-tab:has(:text('Notifications')):not(:has(.badge))");
-    await contains(".o-mail-MessagingMenuItem", { count: 0 });
+    await contains(".o-mail-MessageInCard", { count: 0 });
     // simulate receiving a new needaction message
     const messageId_1 = pyEnv["mail.message"].create({
         author_id: partnerId,
@@ -490,8 +491,8 @@ test("receive new needaction messages", async () => {
             .as_dict(),
     });
     await contains(".o-mail-MessagingMenu-tab:has(:text('Notifications')):has(.badge:text(1))");
-    await contains(".o-mail-MessagingMenuItem");
-    await contains(".o-mail-MessagingMenuItem:has(:text('Frodo Baggins: not empty 1'))");
+    await contains(".o-mail-MessageInCard");
+    await contains(".o-mail-MessageInCard:has(:text('not empty 1'))");
     // simulate receiving a new needaction message
     const messageId_2 = pyEnv["mail.message"].create({
         author_id: partnerId,
@@ -515,9 +516,9 @@ test("receive new needaction messages", async () => {
             .as_dict(),
     });
     await contains(".o-mail-MessagingMenu-tab:has(:text('Notifications')):has(.badge:text(2))");
-    await contains(".o-mail-MessagingMenuItem", { count: 2 });
-    await contains(".o-mail-MessagingMenuItem:has(:text('Frodo Baggins: not empty 1'))");
-    await contains(".o-mail-MessagingMenuItem:has(:text('Frodo Baggins: not empty 2'))");
+    await contains(".o-mail-MessageInCard", { count: 2 });
+    await contains(".o-mail-MessageInCard:has(:text('not empty 1'))");
+    await contains(".o-mail-MessageInCard:has(:text('not empty 2'))");
 });
 
 test("receive a message that is not linked to thread", async () => {
@@ -526,7 +527,7 @@ test("receive a message that is not linked to thread", async () => {
     const partnerId = pyEnv["res.partner"].create({ name: "Frodo Baggins" });
     await start();
     await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
-    await contains(".o-mail-MessagingMenuItem", { count: 0 });
+    await contains(".o-mail-MessageInCard", { count: 0 });
     // simulate receiving a new needaction message that is not linked to thread
     const messageId_1 = pyEnv["mail.message"].create({
         author_id: partnerId,
@@ -549,8 +550,8 @@ test("receive a message that is not linked to thread", async () => {
             .as_dict(),
     });
     await contains("button:has(:text('Notifications'))", { contains: [".badge:text('1')"] });
-    await contains(".o-mail-MessagingMenuItem");
-    await contains(".o-mail-MessagingMenuItem:has(:text('needaction message'))");
+    await contains(".o-mail-MessageInCard");
+    await contains(".o-mail-MessageInCard:has(:text('needaction message'))");
 });
 
 test("basic rendering: sidebar", async () => {
@@ -857,28 +858,28 @@ test("Unfollow message", async function () {
     );
     await start();
     await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
-    await contains(".o-mail-MessagingMenuItem", { count: 3 });
-    await click(
-        ".o-mail-MessagingMenuItem:has(:text('Thread followed')):eq(0) [title='Message Actions']"
-    );
+    await contains(".o-mail-MessageInCard", { count: 3 });
+    await click("[title='Message Actions']", {
+        parent: [".o-mail-MessageInCard:has(:text('Thread followed')):eq(0)"],
+    });
     await contains(".o-dropdown-item:contains('Unfollow')");
-    await click(
-        ".o-mail-MessagingMenuItem:has(:text('Thread followed')):eq(1) [title='Message Actions']"
-    );
+    await click("[title='Message Actions']", {
+        parent: [".o-mail-MessageInCard:has(:text('Thread followed')):eq(1)"],
+    });
     await contains(".o-dropdown-item:contains('Unfollow')");
-    await click(
-        ".o-mail-MessagingMenuItem:has(:text('Thread not followed')) [title='Message Actions']"
-    );
+    await click("[title='Message Actions']", {
+        parent: [".o-mail-MessageInCard:has(:text('Thread not followed'))"],
+    });
     await contains(".o-dropdown-item:contains('Unfollow')", { count: 0 });
-    await click(
-        ".o-mail-MessagingMenuItem:has(:text('Thread followed')):eq(0) [title='Message Actions']"
-    );
+    await click("[title='Message Actions']", {
+        parent: [".o-mail-MessageInCard:has(:text('Thread followed')):eq(0)"],
+    });
     await click(".o-dropdown-item:contains('Unfollow')");
     // Unfollowing message 0 marks all messages of the thread as read -> All messages on 'Thread followed' removed
-    await contains(".o-mail-MessagingMenuItem");
-    await click(
-        ".o-mail-MessagingMenuItem:has(:text('Thread not followed')) [title='Message Actions']"
-    );
+    await contains(".o-mail-MessageInCard");
+    await click("[title='Message Actions']", {
+        parent: [".o-mail-MessageInCard:has(:text('Thread not followed'))"],
+    });
     await contains(".o-dropdown-item:contains('Unfollow')", { count: 0 });
 });
 
@@ -915,12 +916,12 @@ test("messages marked as read leave the unread filter but remain in the full inb
     await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
     await contains("button.active:has(:text('Notifications'))");
     await contains("button.o-active:text('Unread')");
-    await contains(".o-mail-MessagingMenuItem", { count: 2 });
+    await contains(".o-mail-MessageInCard", { count: 2 });
     await click("button:text('Mark all read')");
     await contains("button.active:has(:text('Notifications'))");
     await contains(".o-mail-MessagingMenuEmpty:has(:text('You\\'re all caught up!'))");
-    await click("button:text('All')");
-    await contains(".o-mail-MessagingMenuItem", { count: 2 });
+    await click(".o-mail-MessagingMenu-filter:text('All')");
+    await contains(".o-mail-MessageInCard", { count: 2 });
 });
 
 test("mark a single message as read removes it from the unread filter but keeps it in the full inbox", async () => {
@@ -951,17 +952,14 @@ test("mark a single message as read removes it from the unread filter but keeps 
     await start();
     await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
     await contains("button.active:has(:text('Notifications'))");
-    await contains(".o-mail-MessagingMenuItem", { count: 2 });
-    await click(
-        ".o-mail-MessagingMenuItem:has(:text('You: not empty 1')) [title='Message Actions']"
-    );
-    await click("button:text('Mark as Read')");
-    await contains(".o-mail-MessagingMenuItem", { count: 1 });
-    await contains(".o-mail-MessagingMenuItem:has(:text('You: not empty 2'))");
-    await click("button:text('All')");
-    await contains(".o-mail-MessagingMenuItem", { count: 2 });
-    await contains(".o-mail-MessagingMenuItem:has(:text('You: not empty 1'))");
-    await contains(".o-mail-MessagingMenuItem:has(:text('You: not empty 2'))");
+    await contains(".o-mail-MessageInCard", { count: 2 });
+    await click(".o-mail-MessageInCard:has(:text('not empty 1')) button:text('Mark as read')");
+    await contains(".o-mail-MessageInCard", { count: 1 });
+    await contains(".o-mail-MessageInCard:has(:text('not empty 2'))");
+    await click(".o-mail-MessagingMenu-filter:text('All')");
+    await contains(".o-mail-MessageInCard", { count: 2 });
+    await contains(".o-mail-MessageInCard:has(:text('not empty 1'))");
+    await contains(".o-mail-MessageInCard:has(:text('not empty 2'))");
 });
 
 test("full inbox shows all messages after marking all as read and clearing the unread filter", async () => {
@@ -980,12 +978,104 @@ test("full inbox shows all messages after marking all as read and clearing the u
     }
     await start();
     await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
-    await contains(".o-mail-MessagingMenuItem", { count: 20 });
+    await contains(".o-mail-MessageInCard", { count: 20 });
     await click("button:text('Mark all read')");
     await contains(".o-mail-MessagingMenuEmpty:has(:text('You\\'re all caught up!'))");
-    await click("button:text('All')");
+    await click(".o-mail-MessagingMenu-filter:text('All')");
     await scroll(".o-mail-MessagingMenu-tabContent", "bottom");
-    await contains(".o-mail-MessagingMenuItem", { count: 40 });
+    await contains(".o-mail-MessageInCard", { count: 40 });
+});
+
+test("notification cards:messages are grouped by day from newest to oldest", async () => {
+    mockDate("2023-01-03 12:00:00");
+    const pyEnv = await startServer();
+    pyEnv["res.users"].write(serverState.userId, { notification_type: "inbox" });
+    const messageIds = pyEnv["mail.message"].create([
+        { body: "today message 1", needaction: true },
+        { body: "today message 2", needaction: true },
+        { body: "old message", date: "2019-04-20 10:00:00", needaction: true },
+    ]);
+    pyEnv["mail.notification"].create(
+        messageIds.map((messageId) => ({
+            mail_message_id: messageId,
+            notification_type: "inbox",
+            res_partner_id: serverState.partnerId,
+        }))
+    );
+    await start();
+    await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
+    await contains(".o-mail-MessageInCard", { count: 3 });
+    await contains(".o-mail-DateSection", { count: 2 });
+    await contains(".o-mail-DateSection:text('Today')");
+    await contains(".o-mail-DateSection:text('Apr 20, 2019')", {
+        after: [".o-mail-DateSection:text('Today')"],
+    });
+});
+
+test("notification cards:open document from a card opens the related record", async () => {
+    const pyEnv = await startServer();
+    pyEnv["res.users"].write(serverState.userId, { notification_type: "inbox" });
+    const partnerId = pyEnv["res.partner"].create({ name: "Card Partner" });
+    const messageId = pyEnv["mail.message"].create({
+        body: "Open this document",
+        model: "res.partner",
+        needaction: true,
+        res_id: partnerId,
+    });
+    pyEnv["mail.notification"].create({
+        mail_message_id: messageId,
+        notification_type: "inbox",
+        res_partner_id: serverState.partnerId,
+    });
+    await start();
+    await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
+    await click("button:text('Open document')", {
+        parent: [".o-mail-MessageInCard:has(:text('Open this document'))"],
+    });
+    await contains(".o_form_view .o_last_breadcrumb_item:text('Card Partner')");
+});
+
+test("notification cards:mark a message as read from its card", async () => {
+    const pyEnv = await startServer();
+    pyEnv["res.users"].write(serverState.userId, { notification_type: "inbox" });
+    const messageId = pyEnv["mail.message"].create({
+        body: "unread message",
+        needaction: true,
+    });
+    pyEnv["mail.notification"].create({
+        mail_message_id: messageId,
+        notification_type: "inbox",
+        res_partner_id: serverState.partnerId,
+    });
+    await start();
+    await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
+    await contains(".o-mail-MessageInCard:has(:text('unread message'))");
+    await click("button:text('Mark as read')", {
+        parent: [".o-mail-MessageInCard:has(:text('unread message'))"],
+    });
+    await contains(".o-mail-MessageInCard", { count: 0 });
+    await click(".o-mail-MessagingMenu-filter:text('All')");
+    await contains(".o-mail-MessageInCard:has(:text('unread message'))");
+});
+
+test("notification cards:message without thread cannot open a document", async () => {
+    const pyEnv = await startServer();
+    pyEnv["res.users"].write(serverState.userId, { notification_type: "inbox" });
+    const messageId = pyEnv["mail.message"].create({
+        body: "message without thread",
+        needaction: true,
+    });
+    pyEnv["mail.notification"].create({
+        mail_message_id: messageId,
+        notification_type: "inbox",
+        res_partner_id: serverState.partnerId,
+    });
+    await start();
+    await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
+    await contains(".o-mail-MessageInCard:has(:text('message without thread'))");
+    await contains(".o-mail-MessageInCard button:text('Mark as read')");
+    await contains(".o-mail-MessageInCard button:text('Open document')", { count: 0 });
+    await contains(".o-mail-MessageInCard a", { count: 0 });
 });
 
 test("post a simple message", async () => {
@@ -2033,8 +2123,11 @@ test("failure on loading messages should display error", async () => {
     );
     await start();
     // Let all init RPCs settle so they are not in the same batch as the failing messages fetch.
-    await openDiscuss();
-    await waitStoreFetch("/mail/messaging_menu/discuss.channel/load_more");
+    await openDiscuss(MENU_ACTIVE_IDS.CHAT);
+    await waitStoreFetch([
+        "/mail/messaging_menu/discuss.channel/load_more",
+        "/mail/messaging_menu/discuss.channel/load_more",
+    ]);
     messageFetchShouldFail = true;
     await openDiscuss(chatId);
     await contains(".o-mail-Thread:has(:text('An error occurred while loading messages.'))");
@@ -2064,8 +2157,11 @@ test("failure on loading messages should prompt retry button", async () => {
     );
     await start();
     // Let all init RPCs settle so they are not in the same batch as the failing messages fetch.
-    await openDiscuss();
-    await waitStoreFetch("/mail/messaging_menu/discuss.channel/load_more");
+    await openDiscuss(MENU_ACTIVE_IDS.CHAT);
+    await waitStoreFetch([
+        "/mail/messaging_menu/discuss.channel/load_more",
+        "/mail/messaging_menu/discuss.channel/load_more",
+    ]);
     messageFetchShouldFail = true;
     await openDiscuss(chatId);
     await contains("button:text('Try again')");
@@ -2109,8 +2205,11 @@ test("Retry on failed initial load should load messages", async () => {
     );
     await start();
     // Let all init RPCs settle so they are not in the same batch as the failing messages fetch.
-    await openDiscuss();
-    await waitStoreFetch("/mail/messaging_menu/discuss.channel/load_more");
+    await openDiscuss(MENU_ACTIVE_IDS.CHAT);
+    await waitStoreFetch([
+        "/mail/messaging_menu/discuss.channel/load_more",
+        "/mail/messaging_menu/discuss.channel/load_more",
+    ]);
     messageFetchShouldFail = true;
     await openDiscuss(chatId);
     await contains("button:text('Try again')");
@@ -2425,6 +2524,149 @@ test("Escape key should focus the composer if it's not focused", async () => {
     await click("button[title='Pinned Messages']");
     triggerHotkey("escape");
     await contains(".o-mail-Composer-input:focus");
+});
+
+test("header fits a narrow content area", async () => {
+    const pyEnv = await startServer();
+    const channelId = pyEnv["discuss.channel"].create({ name: "General" });
+    await start();
+    await openDiscuss(channelId);
+    await contains(".o-discuss-ChannelMemberList"); // wait for auto-open of this panel
+    await patchUiSize({ width: 800 });
+    await animationFrame();
+    const content = queryOne(".o-mail-DiscussContent");
+    expect(content.scrollWidth).toBe(content.clientWidth);
+});
+
+test("long description does not truncate the parent channel name", async () => {
+    const pyEnv = await startServer();
+    const parentId = pyEnv["discuss.channel"].create({ name: "General" });
+    const subChannelId = pyEnv["discuss.channel"].create({
+        name: "Troubleshooting",
+        parent_channel_id: parentId,
+        description: "A description too long for the header. ".repeat(5),
+    });
+    await start();
+    await openDiscuss(subChannelId);
+    await contains(".o-discuss-ChannelMemberList"); // wait for auto-open of this panel
+    await patchUiSize({ width: 1400 });
+    await animationFrame();
+    const parentName = queryOne(".o-mail-DiscussContent-header span[title='General']");
+    expect(parentName.scrollWidth).toBe(parentName.clientWidth);
+});
+
+test("short description keeps the width of its text", async () => {
+    const pyEnv = await startServer();
+    const channelId = pyEnv["discuss.channel"].create({ name: "General", description: "Short" });
+    await start();
+    await openDiscuss(channelId);
+    await contains(".o-discuss-ChannelMemberList"); // wait for auto-open of this panel
+    await patchUiSize({ width: 1400 });
+    await animationFrame();
+    const description = queryOne(".o-mail-DiscussContent-threadDescription");
+    expect(description.scrollWidth).toBe(description.clientWidth);
+});
+
+test("thread name stays inside a narrow header", async () => {
+    const pyEnv = await startServer();
+    const channelId = pyEnv["discuss.channel"].create({
+        name: "Customer Support and Service Operations for the Benelux and the Nordic Regions 2026",
+        description: "Desc",
+    });
+    await start();
+    await openDiscuss(channelId);
+    await contains(".o-discuss-ChannelMemberList"); // wait for auto-open of this panel
+    // the sidebar is 30vw of the real window: same header width in any window of at least 900px
+    await patchUiSize({ width: 500 + queryRect(".o-mail-DiscussApp-sidebar").width });
+    await animationFrame();
+    const actionsLeft = queryRect(".o-mail-DiscussContent-header .o-mail-ActionList").left;
+    const headerBoxRight = queryRect(".o-mail-DiscussContent-headerBox").right;
+    expect(headerBoxRight).toBeLessThan(actionsLeft);
+    expect(queryRect(".o-mail-DiscussContent-threadNameBox").right).toBeLessThan(headerBoxRight);
+    expect(queryRect(".o-mail-DiscussContent-threadDescriptionBox").right).toBeLessThan(
+        actionsLeft
+    );
+});
+
+test("long thread name is not truncated when it fits next to the description", async () => {
+    const pyEnv = await startServer();
+    const [channelId, longDescriptionChannelId] = pyEnv["discuss.channel"].create([
+        {
+            name: "Customer Support and Service Operations for the Benelux and the Nordic Regions 2026",
+            description: "Quarterly",
+        },
+        {
+            name: "Quality Assurance and Release Management Team",
+            description: "A description too long for the header. ".repeat(5),
+        },
+    ]);
+    await start();
+    await openDiscuss(channelId);
+    await contains(".o-discuss-ChannelMemberList"); // wait for auto-open of this panel
+    // the sidebar is 30vw of the real window: same header width in any window of at least 900px
+    await patchUiSize({ width: 1216 + queryRect(".o-mail-DiscussApp-sidebar").width });
+    await animationFrame();
+    const name = queryOne(".o-mail-DiscussContent-threadName");
+    const description = queryOne(".o-mail-DiscussContent-threadDescription");
+    expect(name.scrollWidth).toBe(name.clientWidth);
+    expect(description.scrollWidth).toBe(description.clientWidth);
+    await openDiscuss(longDescriptionChannelId);
+    await contains(
+        ".o-mail-DiscussContent-threadName[title='Quality Assurance and Release Management Team']"
+    );
+    await patchUiSize({ width: 4000 + queryRect(".o-mail-DiscussApp-sidebar").width });
+    await animationFrame();
+    const fullWidth = queryRect(".o-mail-DiscussContent-threadNameBox").width;
+    const oneLineHeight = queryRect(".o-mail-DiscussContent-threadDescriptionBox").height;
+    await patchUiSize({ width: 1000 + queryRect(".o-mail-DiscussApp-sidebar").width });
+    await animationFrame();
+    expect(queryRect(".o-mail-DiscussContent-threadDescriptionBox").width).toBeGreaterThan(100);
+    expect(queryRect(".o-mail-DiscussContent-threadDescriptionBox").height).toBe(oneLineHeight);
+    expect(queryRect(".o-mail-DiscussContent-threadNameBox").width).toBe(fullWidth);
+});
+
+test("description placeholder stays visible next to a long thread name", async () => {
+    const pyEnv = await startServer();
+    const channelId = pyEnv["discuss.channel"].create({
+        name: "Customer Support and Service Operations for the Benelux and the Nordic Regions 2026",
+    });
+    await start();
+    await openDiscuss(channelId);
+    await contains(".o-discuss-ChannelMemberList"); // wait for auto-open of this panel
+    // the sidebar is 30vw of the real window: same header width in any window of at least 900px
+    await patchUiSize({ width: 900 + queryRect(".o-mail-DiscussApp-sidebar").width });
+    await animationFrame();
+    await contains(".o-mail-DiscussContent-threadDescription[placeholder='Add a description']");
+    expect(queryRect(".o-mail-DiscussContent-threadDescriptionBox").width).toBeGreaterThan(60);
+    await patchUiSize({ width: 500 + queryRect(".o-mail-DiscussApp-sidebar").width });
+    await animationFrame();
+    expect(queryRect(".o-mail-DiscussContent-threadDescriptionBox").width).toBeGreaterThan(20);
+});
+
+test("parent channel chevron does not cover the sub-channel name in a narrow header", async () => {
+    const pyEnv = await startServer();
+    const parentId = pyEnv["discuss.channel"].create({ name: "General" });
+    const subChannelId = pyEnv["discuss.channel"].create({
+        name: "Troubleshooting of the warehouse scanners",
+        parent_channel_id: parentId,
+    });
+    await start();
+    await openDiscuss(subChannelId);
+    await contains(".o-discuss-ChannelMemberList"); // wait for auto-open of this panel
+    await patchUiSize({ width: 900 });
+    await animationFrame();
+    const getVisibleWidth = (selector) =>
+        new Promise((resolve) => {
+            const observer = new IntersectionObserver(([entry]) => {
+                observer.disconnect();
+                resolve(entry.intersectionRect.width);
+            });
+            observer.observe(queryOne(selector));
+        });
+    expect(await getVisibleWidth(".o-mail-DiscussContent-threadNameBox")).toBeGreaterThan(0);
+    expect(
+        await getVisibleWidth(".o-mail-DiscussContent-header [data-icon='chevron_forward']")
+    ).toBe(0);
 });
 
 test("Notification settings: basic rendering", async () => {

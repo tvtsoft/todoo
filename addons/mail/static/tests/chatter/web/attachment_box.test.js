@@ -13,7 +13,13 @@ import {
 } from "@mail/../tests/mail_test_helpers";
 import { describe, expect, test } from "@odoo/hoot";
 import { mockTimeZone } from "@odoo/hoot-mock";
-import { onRpc, pagerNext, pagerPrevious } from "@web/../tests/web_test_helpers";
+import {
+    makeServerError,
+    onRpc,
+    pagerNext,
+    pagerPrevious,
+    serverState,
+} from "@web/../tests/web_test_helpers";
 
 describe.current.tags("desktop");
 defineMailModels();
@@ -69,11 +75,14 @@ test("remove attachment should ask for confirmation", async () => {
     await contains(".o-mail-AttachmentCard");
     await contains("button[title='Remove']");
     await click("button[title='Remove']");
+    await contains(".modal-title:text('Bye-bye, attachment!')");
     await contains(
-        ".modal-body:text('Are you sure you want to delete \"Blah.txt\"? This action cannot be undone.')"
+        ".modal-body:text('Ready to say goodbye to \"Blah.txt\"? It will be gone forever!')"
     );
+    await contains(".modal-footer button.btn-danger:text('Delete')");
+    await contains(".modal-footer button:text('No, keep it')");
     // Confirm the deletion
-    await click(".modal-footer .btn-primary");
+    await click(".modal-footer .btn-danger");
     await contains(".o-mail-AttachmentImage", { count: 0 });
 });
 
@@ -268,9 +277,9 @@ test("removing a copy from the dropdown keeps the other copies", async () => {
     await click(".o-mail-Attachment-duplicateCounter", { text: "3" });
     await click(".o-mail-Attachment-duplicate:eq(0) [title='Remove']");
     await contains(
-        ".modal-body:text('Are you sure you want to delete \"signature.png\"? This action cannot be undone.')"
+        ".modal-body:text('Ready to say goodbye to \"signature.png\"? It will be gone forever!')"
     );
-    await click(".modal-footer .btn-primary");
+    await click(".modal-footer .btn-danger");
     await contains(".o-mail-AttachmentContainer[aria-label='signature.png']");
     await contains(".o-mail-Attachment-duplicateCounter:text('2')");
     await contains(".o-mail-Chatter [aria-label='Attach files']:text('2')");
@@ -305,6 +314,37 @@ test("removing a group of copies asks confirmation and removes all of them at on
     await contains(".o-mail-AttachmentContainer[aria-label='contract.png']");
     // both copies are removed by a single query
     await expect.waitForSteps(["delete 2"]);
+});
+
+test("removing a group of copies keeps those still there when some are not found", async () => {
+    const pyEnv = await startServer();
+    const partnerId = pyEnv["res.partner"].create({});
+    const resData = { mimetype: "image/png", res_id: partnerId, res_model: "res.partner" };
+    const [goneId] = pyEnv["ir.attachment"].create([
+        { checksum: "sign", create_date: "2026-07-25 10:00:00", name: "signature.png", ...resData },
+        { checksum: "sign", create_date: "2026-07-26 10:00:00", name: "signature.png", ...resData },
+    ]);
+    onRpc("/mail/attachment/delete", () => {
+        const [partner] = pyEnv["res.partner"].read(serverState.partnerId);
+        pyEnv["bus.bus"]._sendone(partner, "ir.attachment/delete", { id: goneId });
+        throw makeServerError({ errorName: "werkzeug.exceptions.NotFound" });
+    });
+    await start();
+    await openFormView("res.partner", partnerId, {
+        arch: `
+            <form>
+                <sheet></sheet>
+                <chatter open_attachments="True"/>
+            </form>`,
+    });
+    await contains(".o-mail-Attachment-duplicateCounter:text('2')");
+    await click(".o-mail-Attachment-unlink");
+    await click(".o-mail-AttachmentDeleteDialog-deleteAll");
+    await contains(
+        ".o_notification:has(.o_notification_bar.bg-danger):has(.o_notification_content:text('Attachment not found'))"
+    );
+    await contains(".o-mail-Attachment-duplicateCounter", { count: 0 });
+    await contains(".o-mail-AttachmentContainer[title='signature.png']");
 });
 
 test("removing a group of copies can spare the attachment it stands for", async () => {
@@ -485,10 +525,10 @@ test("removing the last attachment should close the attachment box", async () =>
     await contains(".o-mail-AttachmentBox");
     await click("button[title='Remove']");
     await contains(
-        ".modal-body:text('Are you sure you want to delete \"Blah.txt\"? This action cannot be undone.')"
+        ".modal-body:text('Ready to say goodbye to \"Blah.txt\"? It will be gone forever!')"
     );
     // Confirm the deletion
-    await click(".modal-footer .btn-primary");
+    await click(".modal-footer .btn-danger");
     await contains(".o-mail-AttachmentBox", { count: 0 });
 });
 

@@ -259,7 +259,7 @@ class SaleOrder(models.Model):
         precompute=True,
         readonly=False,
         check_company=True,
-        domain="[('payment_type', '=', 'inbound'), ('company_id', '=', company_id)]",
+        domain=[('payment_type', '=', 'inbound')],
     )
     pricelist_id = fields.Many2one(
         comodel_name="product.pricelist",
@@ -443,13 +443,15 @@ class SaleOrder(models.Model):
             ("started", "Started"),
             ("partial", "Partially Delivered"),
             ("full", "Fully Delivered"),
+            ('cancel', 'Cancelled'),
         ],
         string="Delivery Status",
         compute="_compute_delivery_status",
         store=True,
         help="Blue: Not Delivered/Started\n\
             Orange: Partially Delivered\n\
-            Green: Fully Delivered",
+            Green: Fully Delivered\n\
+            Red: Cancelled",
     )
     duplicated_order_ids = fields.Many2many(
         comodel_name="sale.order", compute="_compute_duplicated_order_ids"
@@ -796,7 +798,7 @@ class SaleOrder(models.Model):
         # directly linked to the SO.
         for order in self:
             invoices = order.order_line.invoice_lines.move_id.filtered(
-                lambda r: r.move_type in ("out_invoice", "out_refund")
+                lambda r: r.move_type in ("out_invoice", "out_refund", "out_receipt")
             )
             order.invoice_ids = invoices
             order.invoice_count = len(invoices)
@@ -828,7 +830,7 @@ class SaleOrder(models.Model):
                     (
                         "order_line",
                         "not any",
-                        [("invoice_lines.move_id.move_type", "in", ("out_invoice", "out_refund"))],
+                        [("invoice_lines.move_id.move_type", "in", ("out_invoice", "out_refund", "out_receipt"))],
                     )
                 ]
                 if len(value) == 1:
@@ -843,7 +845,7 @@ class SaleOrder(models.Model):
                         JOIN account_move_line aml ON aml.id = soli_rel.invoice_line_id
                         JOIN account_move am ON am.id = aml.move_id
                     WHERE
-                        am.move_type in ('out_invoice', 'out_refund') AND
+                        am.move_type in ('out_invoice', 'out_refund', 'out_receipt') AND
                         am.id = ANY(%s)
                     """,
                     list(value),
@@ -856,7 +858,7 @@ class SaleOrder(models.Model):
                 "order_line.invoice_lines",
                 "any",
                 [
-                    ("move_id.move_type", "in", ("out_invoice", "out_refund")),
+                    ("move_id.move_type", "in", ("out_invoice", "out_refund", "out_receipt")),
                     ("move_id", operator, value),
                 ],
             )
@@ -1057,6 +1059,8 @@ class SaleOrder(models.Model):
             "state",
         ])
 
+        accessible_orders = self.env['sale.order']._search([])
+
         result = self.env.execute_query(
             SQL(
                 """
@@ -1072,10 +1076,12 @@ class SaleOrder(models.Model):
                         sale_order.origin = duplicate_order.name
                         OR sale_order.client_order_ref = duplicate_order.client_order_ref
                        )
+                   AND duplicate_order.id IN %(accessible_orders)s
                  WHERE sale_order.id IN %(orders)s
               GROUP BY sale_order.id
             """,
                 orders=tuple(orders.ids),
+                accessible_orders=accessible_orders.subselect(),
             )
         )
         return {order_id: set(duplicate_ids) for order_id, duplicate_ids in result}
@@ -1537,9 +1543,6 @@ class SaleOrder(models.Model):
             "proforma": self.env.context.get("proforma", False),
         }
 
-        for order in self:
-            order._portal_ensure_token()
-
         if len(self) > 1:
             ctx["default_composition_mode"] = "mass_mail"
         else:
@@ -1548,6 +1551,9 @@ class SaleOrder(models.Model):
                 mail_template = self._find_mail_template()
                 if mail_template:
                     ctx.update({"default_template_id": mail_template.id, "mark_so_as_sent": True})
+            else:
+                for order in self:
+                    order._portal_ensure_token()
 
         action = {
             "name": self.env._("Send"),
@@ -1648,6 +1654,17 @@ class SaleOrder(models.Model):
 
         return True
 
+    def _action_confirm_demo(self):
+        """ Reset already-confirmed demo SOs (and remove their demo invoices) before
+        confirming so reinstallation of downstream modules cleanly regenerates demo data. """
+        orders_to_reset = self.filtered(lambda so: so.state not in ('draft', 'sent'))
+        if orders_to_reset:
+            if invoices := orders_to_reset.invoice_ids:
+                invoices.filtered(lambda m: m.state == 'posted').button_draft()
+                invoices.with_context(force_delete=True).unlink()
+            orders_to_reset.with_context(tracking_disable=True).write({'state': 'draft'})
+        return self.action_confirm()
+
     def _should_be_locked(self):
         self.ensure_one()
         # Public user can confirm SO, so we check the group on any record creator.
@@ -1719,12 +1736,17 @@ class SaleOrder(models.Model):
         cron = self.env.ref("sale.send_pending_emails_cron", raise_if_not_found=False)
         cron_enabled = cron and cron.sudo().active
         if async_send and cron_enabled and allow_deferred_sending:
+            if self.pending_email_template_id and mail_template == self.env.ref(
+                'sale.mail_template_sale_payment_executed', raise_if_not_found=False
+            ):
+                # Only one email can wait, and the waiting one is what the customer expects.
+                return
             # Schedule the email to be sent asynchronously.
             self.pending_email_template_id = mail_template
             cron._trigger()
         else:  # Async emails are disabled, either by the user or we are in the cron job.
             # Send the email synchronously.
-            self.with_context(force_send=True).message_post_with_source(
+            self.with_context(mail_notify_force_send=True).message_post_with_source(
                 mail_template,
                 email_layout_xmlid="mail.mail_notification_light",
                 subtype_xmlid="mail.mt_comment",
@@ -1940,6 +1962,7 @@ class SaleOrder(models.Model):
             "fiscal_position_id",
             "invoice_incoterm_id",
             "incoterm_location",
+            "document_tax_mode",
         ]
 
     def _nothing_to_invoice_error_message(self):
@@ -1958,7 +1981,7 @@ class SaleOrder(models.Model):
 
     def _get_update_prices_lines(self):
         """Determine the lines whose prices should be recomputed on pricelist change."""
-        return self.order_line.filtered(lambda line: not line.display_type)
+        return self.order_line.filtered(lambda line: not line.display_type and line.product_id)
 
     def _get_invoiceable_lines(self, final=False):
         """Return the invoiceable lines for order `self`."""
@@ -2623,10 +2646,15 @@ class SaleOrder(models.Model):
 
         Note: self.ensure_one()
 
+        If no prepayment is required, the full amount must be paid to prevent partial (e.g., split)
+        payments from confirming the order.
+
         :return: Whether `self.amount_paid` is higher than the prepayment required amount.
         :rtype: bool
         """
         self.ensure_one()
+        if not self.prepayment_percent:
+            return self._is_paid()
         amount_comparison = self.currency_id.compare_amounts(
             self._get_prepayment_required_amount(), self.amount_paid
         )

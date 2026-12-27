@@ -164,6 +164,7 @@ export class FileSelectorControlPanel extends Component {
             isValidUrl: false,
             isValidFileFormat: false,
             isValidatingUrl: false,
+            isUploadingUrl: false,
         });
         this.debouncedValidateUrl = useDebounced(this.props.validateUrl, 500);
 
@@ -184,6 +185,9 @@ export class FileSelectorControlPanel extends Component {
     }
 
     get enableUrlUploadClick() {
+        if (this.state.isUploadingUrl) {
+            return false;
+        }
         return (
             !this.state.showUrlInput ||
             (this.state.urlInput && this.state.isValidUrl && this.state.isValidFileFormat)
@@ -194,8 +198,10 @@ export class FileSelectorControlPanel extends Component {
         if (!this.state.showUrlInput) {
             this.state.showUrlInput = true;
         } else {
+            this.state.isUploadingUrl = true;
             await this.props.uploadUrl(this.state.urlInput);
             this.state.urlInput = "";
+            this.state.isUploadingUrl = false;
         }
     }
 
@@ -236,6 +242,7 @@ export class FileSelector extends Component {
         modalRef: t.function(),
         multiSelect: t.boolean().optional(),
         onAttachmentChange: t.function().optional(),
+        onAttachmentRemoved: t.function().optional(),
         pendingAttachments: t.array().optional(),
         resId: t.or([t.string(), t.number(), t.literal(false)]).optional(),
         resModel: t.string().optional(),
@@ -468,6 +475,7 @@ export class FileSelector extends Component {
         this.state.attachments = this.state.attachments.filter(
             (attachment) => attachment.id !== attachmentId
         );
+        this.props.onAttachmentRemoved?.(attachmentId);
     }
 
     selectAttachment(attachment) {

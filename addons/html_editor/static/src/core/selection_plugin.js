@@ -19,6 +19,7 @@ import {
     descendants,
     findNode,
     firstLeaf,
+    getCommonAncestor,
     lastLeaf,
 } from "@html_editor/utils/dom_traversal";
 import { getActiveHotkey } from "@web/core/hotkeys/hotkey_utils";
@@ -105,6 +106,17 @@ export const isHtmlContentSupported = weakMemoize(
             '[data-oe-model]:not([data-oe-type="html"]):not([data-oe-field="arch"]):not([data-oe-translation-source-sha])'
         )
 );
+
+/**
+ * Builds a Range only when needed, Chrome updates every Range on each DOM
+ * change until it is garbage collected, which can take a long time.
+ */
+function makeRange(startContainer, startOffset, endContainer, endOffset) {
+    const range = new Range();
+    range.setStart(startContainer, startOffset);
+    range.setEnd(endContainer, endOffset);
+    return range;
+}
 
 /**
  * @returns edge text nodes if they do not have content selected
@@ -331,7 +343,10 @@ export class SelectionPlugin extends Plugin {
         this.addGlobalDomListener("selectionchange", () => {
             this.updateActiveSelection();
             const selection = this.document.getSelection();
-            if (this.isSelectionInEditable(selection)) {
+            if (
+                this.isSelectionInEditable(selection) &&
+                this.editable.contains(this.document.activeElement)
+            ) {
                 scrollToSelection(selection);
             }
         });
@@ -546,7 +561,9 @@ export class SelectionPlugin extends Plugin {
             }
             // For Safari, in edge cases in collaboration, the selection can be
             // wrong (e.g. offsets are out of range) while the range is correct.
-            // We use range's offsets instead of selection's.
+            // We use range's containers and offsets instead of selection's.
+            anchorNode = direction ? range.startContainer : range.endContainer;
+            focusNode = direction ? range.endContainer : range.startContainer;
             anchorOffset = direction ? range.startOffset : range.endOffset;
             focusOffset = direction ? range.endOffset : range.startOffset;
 
@@ -556,9 +573,8 @@ export class SelectionPlugin extends Plugin {
                 direction === DIRECTIONS.RIGHT
                     ? [anchorNode, anchorOffset, focusNode, focusOffset]
                     : [focusNode, focusOffset, anchorNode, anchorOffset];
-            range = this.document.createRange();
-            range.setStart(startContainer, startOffset);
-            range.setEnd(endContainer, endOffset);
+            const isCollapsed = startContainer === endContainer && startOffset === endOffset;
+            let intersectionRange;
 
             activeSelection = {
                 anchorNode,
@@ -569,11 +585,19 @@ export class SelectionPlugin extends Plugin {
                 startOffset,
                 endContainer,
                 endOffset,
-                commonAncestorContainer: range.commonAncestorContainer,
-                isCollapsed: range.collapsed,
+                commonAncestorContainer: getCommonAncestor([startContainer, endContainer]),
+                isCollapsed,
                 direction,
-                toString: () => (range.collapsed ? "" : selection.toString()),
-                intersectsNode: (node) => range.intersectsNode(node),
+                toString: () => (isCollapsed ? "" : selection.toString()),
+                intersectsNode: (node) => {
+                    intersectionRange ??= makeRange(
+                        startContainer,
+                        startOffset,
+                        endContainer,
+                        endOffset
+                    );
+                    return intersectionRange.intersectsNode(node);
+                },
             };
         }
 
@@ -606,7 +630,6 @@ export class SelectionPlugin extends Plugin {
      */
     createEditorSelection(anchorNode, anchorOffset, focusNode, focusOffset, direction) {
         let startContainer, startOffset, endContainer, endOffset;
-        const range = new Range();
         if (direction) {
             [startContainer, startOffset] = [anchorNode, anchorOffset];
             [endContainer, endOffset] = [focusNode, focusOffset];
@@ -615,8 +638,6 @@ export class SelectionPlugin extends Plugin {
             [endContainer, endOffset] = [anchorNode, anchorOffset];
         }
 
-        range.setStart(startContainer, startOffset);
-        range.setEnd(endContainer, endOffset);
         return Object.freeze({
             ...this.activeSelection,
             anchorNode,
@@ -627,8 +648,9 @@ export class SelectionPlugin extends Plugin {
             startOffset,
             endContainer,
             endOffset,
-            commonAncestorContainer: range.commonAncestorContainer,
-            cloneContents: () => range.cloneContents(),
+            commonAncestorContainer: getCommonAncestor([startContainer, endContainer]),
+            cloneContents: () =>
+                makeRange(startContainer, startOffset, endContainer, endOffset).cloneContents(),
         });
     }
     /**
@@ -796,6 +818,10 @@ export class SelectionPlugin extends Plugin {
         if (selection) {
             if (documentSelectionIsInEditable || selection.anchorNode === null) {
                 selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+            }
+            // Focus handlers may move the selection outside the editor.
+            // Only use it if it still belongs to the editable.
+            if (this.isSelectionInEditable(selection)) { 
                 this.activeSelection = this.makeActiveSelection(selection, true);
             } else {
                 let range = new Range();

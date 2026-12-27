@@ -69,7 +69,8 @@
         }
     }
 
-    & > p:last-child, .o-mail-Message-richBody > p:last-child {
+    & > :is(p, ul, ol):last-child, .o-mail-Message-richBody > :is(p, ul, ol):last-child,
+    .o-mail-Message-richBody > :is(ul, ol):has(+ .o-mail-Message-edited:last-child) {
         margin-bottom: 0 !important;
     }
 
@@ -193,6 +194,12 @@
 
     .o-mail-Message.o-isMobileOS & i[data-icon="more_vert"] {
         opacity: 15%;
+    }
+
+    .o-mail-Message:not(.o-isMobileOS) & .o_btn_circle:before {
+        // Wider than the button: don't steal the pointer from the neighbouring actions.
+        // Phones space the actions apart, so keep the bigger tap target there.
+        pointer-events: none;
     }
 }
 

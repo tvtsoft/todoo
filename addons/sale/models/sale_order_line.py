@@ -1,3 +1,4 @@
+import uuid
 from collections import defaultdict
 from datetime import timedelta
 
@@ -6,7 +7,7 @@ from markupsafe import Markup
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
 from odoo.fields import Command, Domain
-from odoo.tools import float_compare, float_is_zero, format_date, groupby
+from odoo.tools import float_compare, float_is_zero, float_round, format_date, formatLang, frozendict, groupby
 
 
 class SaleOrderLine(models.Model):
@@ -182,7 +183,7 @@ class SaleOrderLine(models.Model):
         ondelete="cascade",
         domain="[('order_id', '=', order_id)]",
         copy=False,
-        index=True,
+        index="btree_not_null",
     )
     linked_line_ids = fields.One2many(
         string="Linked Order Lines", comodel_name="sale.order.line", inverse_name="linked_line_id"
@@ -231,7 +232,7 @@ class SaleOrderLine(models.Model):
     discount = fields.Float(
         string="Discount (%)",
         compute="_compute_discount",
-        digits="Discount",
+        min_display_digits="Discount",
         store=True,
         readonly=False,
         precompute=True,
@@ -324,6 +325,8 @@ class SaleOrderLine(models.Model):
     analytic_line_ids = fields.One2many(
         comodel_name="account.analytic.line", inverse_name="so_line", string="Analytic lines"
     )
+    # precomputed as the amounts, which are precomputed, read it to prepare the tax base lines
+    analytic_distribution = fields.Json(compute="_compute_analytic_distribution", store=True, precompute=True)
 
     invoice_lines = fields.Many2many(
         comodel_name="account.move.line",
@@ -713,14 +716,10 @@ class SaleOrderLine(models.Model):
 
     @api.depends("product_id", "company_id")
     def _compute_tax_ids(self):
-        lines_by_company = defaultdict(lambda: self.env["sale.order.line"])
         cached_taxes = {}
-        for line in self:
-            if line.product_type == "combo":
-                line.tax_ids = False
-                continue
-            lines_by_company[line.company_id] += line
-        for company, lines in lines_by_company.items():
+        combo_lines = self.filtered(lambda line: line.product_type == "combo")
+        combo_lines.tax_ids = False
+        for company, lines in (self - combo_lines).grouped('company_id').items():
             for line in lines.with_company(company):
                 taxes = None
                 if line.product_id:
@@ -1012,6 +1011,7 @@ class SaleOrderLine(models.Model):
     @api.depends("product_id", "product_uom_id", "product_uom_qty")
     def _compute_discount(self):
         discount_enabled = self.env["product.pricelist.item"]._is_discount_feature_enabled()
+        discount_precision = self.env["decimal.precision"].precision_get("Discount")
         for line in self:
             if not line.product_id or line.display_type:
                 line.discount = 0.0
@@ -1040,7 +1040,7 @@ class SaleOrderLine(models.Model):
                 if (discount > 0 and base_price > 0) or (discount < 0 and base_price < 0):
                     # only show negative discounts if price is negative
                     # otherwise it's a surcharge which shouldn't be shown to the customer
-                    line.discount = discount
+                    line.discount = float_round(discount, precision_digits=discount_precision)
 
     def _prepare_base_line_for_taxes_computation(self, **kwargs):
         """Convert the current record to a dictionary in order to use the generic taxes computation
@@ -1508,6 +1508,8 @@ class SaleOrderLine(models.Model):
         "qty_delivered",
         "product_uom_qty",
         "price_unit",
+        "discount",
+        "tax_ids",
     )
     def _compute_untaxed_amount_to_invoice(self):
         """Total of remaining amount to invoice on the sale order line (taxes excl.) as
@@ -1528,7 +1530,7 @@ class SaleOrderLine(models.Model):
                 price_subtotal = 0.0
                 uom_qty_to_consider = (
                     line.qty_delivered
-                    if line.product_id.invoice_policy == "delivery"
+                    if line.invoice_policy == "delivery"
                     else line.product_uom_qty
                 )
                 price_reduce = line.price_unit * (1 - (line.discount or 0.0) / 100.0)
@@ -1592,13 +1594,24 @@ class SaleOrderLine(models.Model):
             else:
                 line.amount_to_invoice = 0.0
 
-    @api.depends("price_unit", "qty_invoiced_at_date", "qty_delivered_at_date")
+    @api.depends(
+        "price_unit", "discount", "tax_ids", "qty_invoiced_at_date", "qty_delivered_at_date"
+    )
     @api.depends_context("accrual_entry_date")
     def _compute_amount_to_invoice_at_date(self):
         for line in self:
-            line.amount_to_invoice_at_date = (
-                line.qty_delivered_at_date - line.qty_invoiced_at_date
-            ) * line.price_unit
+            qty_to_invoice = line.qty_delivered_at_date - line.qty_invoiced_at_date
+            price_reduce = line._get_discounted_price()
+            amount = price_reduce * qty_to_invoice
+            if line.tax_ids.filtered(lambda tax: tax.price_include):
+                amount = line.tax_ids.compute_all(
+                    price_reduce,
+                    currency=line.currency_id,
+                    quantity=qty_to_invoice,
+                    product=line.product_id,
+                    partner=line.order_id.partner_id,
+                )["total_excluded"]
+            line.amount_to_invoice_at_date = amount
 
     def _get_accrual_domain(self, date=False):
         """Reused by account.accrued.orders.wizard and stock_account's Stock Valuation report.
@@ -1606,20 +1619,21 @@ class SaleOrderLine(models.Model):
         ones currently out of sync, or that were out of sync as of `date` but have since been
         settled (nothing left to accrue today). Extended by `sale_stock`, which can also detect
         a delivery-side mismatch via stock moves.
+        Lines with an accrual entry still active as of `date` are left out,
+        their mismatch was already accounted for.
         """
         domain = Domain([
             ("state", "=", "sale"),
             ("display_type", "=", False),
             ("is_downpayment", "=", False),
             ("product_id.type", "!=", "combo"),
-            # Lines with an accrual entry that's still standing (posted, not yet reversed or
-            # cancelled) already have their accrual accounted for: excluded until it isn't.
-            (
-                "accrual_move_ids",
-                "not any",
-                [("state", "=", "posted"), ("reversal_move_ids", "=", False)],
-            ),
         ])
+        accrual_entry_date = date or fields.Date.to_date(self.env.context.get("accrual_entry_date")) or fields.Date.context_today(self)
+        domain &= Domain(
+            "accrual_move_ids",
+            "any" if self.env.context.get("already_accrued") else "not any",
+            self.env["account.move"]._get_active_accrual_domain(accrual_entry_date),
+        )
         if date:
             domain &= Domain.OR([
                 [("qty_to_invoice", "!=", 0)],
@@ -1652,7 +1666,8 @@ class SaleOrderLine(models.Model):
         if not date:
             date = fields.Date.to_date(self.env.context.get("accrual_entry_date"))
         accrual_entry_date = date or fields.Date.context_today(self)
-        domain = self._get_accrual_domain(accrual_entry_date)
+        # The date is also put in the context for the stock overrides using no date in _get_accrual_domain
+        domain = self.with_context(accrual_entry_date=fields.Date.to_string(accrual_entry_date))._get_accrual_domain(accrual_entry_date)
         if extra_domain:
             domain &= extra_domain
         order_lines = self.env["sale.order.line"].search(domain)
@@ -1669,16 +1684,19 @@ class SaleOrderLine(models.Model):
 
     @api.depends("order_id.partner_id", "product_id")
     def _compute_analytic_distribution(self):
+        cache = {}
         for line in self:
             if not line.display_type:
-                distribution = line.env["account.analytic.distribution.model"]._get_distribution({
+                arguments = frozendict({
                     "product_id": line.product_id.id,
                     "product_categ_id": line.product_id.categ_id.id,
                     "partner_id": line.order_id.partner_id.id,
                     "partner_category_id": line.order_id.partner_id.category_id.ids,
                     "company_id": line.company_id.id,
                 })
-                line.analytic_distribution = distribution or line.analytic_distribution
+                if arguments not in cache:
+                    cache[arguments] = line.env["account.analytic.distribution.model"]._get_distribution(arguments)
+                line.analytic_distribution = cache[arguments] or line.analytic_distribution
 
     @api.depends("product_id", "state", "qty_invoiced", "qty_delivered")
     def _compute_product_updatable(self):
@@ -1861,6 +1879,22 @@ class SaleOrderLine(models.Model):
             if "price_unit" in vals and "technical_price_unit" not in vals:
                 vals["technical_price_unit"] = vals["price_unit"]
 
+    def copy_data(self, default=None):
+        vals_list = super().copy_data(default=default)
+        # `linked_line_id` isn't copied: relink combo item lines to their
+        # copied combo line through virtual ids instead.
+        vals_by_line = dict(zip(self, vals_list))
+        for line, vals in vals_by_line.items():
+            if not line.combo_item_id or line.linked_virtual_id:
+                continue
+            combo_line_vals = vals_by_line.get(line.linked_line_id)
+            if combo_line_vals:
+                # Keep an existing virtual id, other item lines may use it.
+                if not combo_line_vals.get('virtual_id'):
+                    combo_line_vals['virtual_id'] = str(uuid.uuid4())
+                vals['linked_virtual_id'] = combo_line_vals['virtual_id']
+        return vals_list
+
     def write(self, vals):
         values = vals
         if "display_type" in values:
@@ -1949,25 +1983,27 @@ class SaleOrderLine(models.Model):
         ]
 
     def _update_line_quantity(self, values):
-        orders = self.mapped("order_id")
-        for order in orders:
-            order_lines = self.filtered(lambda x: x.order_id == order)
+        for order, order_lines in self.grouped('order_id').items():
             msg = Markup("<b>%s</b><ul>") % self.env._("The ordered quantity has been updated.")
             for line in order_lines:
                 if "product_id" in values and values["product_id"] != line.product_id.id:
                     # tracking is meaningless if the product is changed as well.
                     continue
-                msg += Markup("<li> %s: <br/>") % line.product_id.display_name
+                msg += Markup("<li> %s: <br/>") % (line.product_id.display_name or line.name)
                 msg += self.env._(
                     "Ordered Quantity: %(old_qty)s -> %(new_qty)s",
-                    old_qty=line.product_uom_qty,
-                    new_qty=values["product_uom_qty"],
+                    old_qty=formatLang(self.env, line.product_uom_qty, dp="Product Unit"),
+                    new_qty=formatLang(self.env, values["product_uom_qty"], dp="Product Unit"),
                 ) + Markup("<br/>")
                 if line.product_id.type == "consu":
-                    msg += self.env._("Delivered Quantity: %s", line.qty_delivered) + Markup(
+                    msg += self.env._(
+                        "Delivered Quantity: %s", formatLang(self.env, line.qty_delivered, dp="Product Unit")
+                    ) + Markup(
                         "<br/>"
                     )
-                msg += self.env._("Invoiced Quantity: %s", line.qty_invoiced) + Markup("<br/>")
+                msg += self.env._(
+                    "Invoiced Quantity: %s", formatLang(self.env, line.qty_invoiced, dp="Product Unit")
+                ) + Markup("<br/>")
             msg += Markup("</ul>")
             order.message_post(body=msg)
 
@@ -2315,13 +2351,10 @@ class SaleOrderLine(models.Model):
         Note: we can't rely on `linked_line_ids` as it will only be populated when both this line
         and its linked lines are saved in the DB, which we can't ensure.
         """
-        lines_by_origin = defaultdict(lambda: self.env["sale.order.line"])
-        lines_by_virtual = defaultdict(lambda: self.env["sale.order.line"])
-        for line in self:
-            if line.linked_line_id._origin:
-                lines_by_origin[line.linked_line_id._origin] |= line
-            if line.linked_virtual_id:
-                lines_by_virtual[line.linked_virtual_id] |= line
+        lines_by_origin = self.filtered(lambda line: line.linked_line_id._origin).grouped(
+            lambda line: line.linked_line_id._origin
+        )
+        lines_by_virtual = self.filtered('linked_virtual_id').grouped('linked_virtual_id')
 
         SaleOrderLine = self.env["sale.order.line"]
         linked_lines_by_line = {}

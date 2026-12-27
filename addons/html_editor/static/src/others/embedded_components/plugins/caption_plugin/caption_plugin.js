@@ -2,8 +2,8 @@ import { Plugin } from "@html_editor/plugin";
 import { _t } from "@web/core/l10n/translation";
 import { closestBlock, isBlock } from "@html_editor/utils/blocks";
 import { renderToElement } from "@web/core/utils/render";
-import { unwrapContents } from "@html_editor/utils/dom";
-import { closestElement } from "@html_editor/utils/dom_traversal";
+import { removeStyle, unwrapContents } from "@html_editor/utils/dom";
+import { closestElement, selectElements } from "@html_editor/utils/dom_traversal";
 import {
     EDITABLE_MEDIA_CLASS,
     isParagraphRelatedElement,
@@ -88,18 +88,19 @@ export class CaptionPlugin extends Plugin {
         paste_html_overrides: this.onPaste.bind(this),
         paste_odoo_editor_html_overrides: this.onPaste.bind(this),
         normalize_processors: (root) => {
-            let figures = [];
-            if (root.matches(CAPTION_SPAN_SELECTOR)) {
-                figures = [closestElement(root, "figure")];
-            } else {
-                figures = [...root.querySelectorAll("figure")]
-                    .filter(figure => figure.querySelectorAll("img").length === 1);
-            }
+            const figures = this.getSingleImageFigures(closestElement(root, "figure") || root);
             figures.forEach((figure) => {
                 const captionSpan = figure.querySelector(CAPTION_SPAN_SELECTOR);
                 const image = figure.querySelector("IMG");
                 if (image && image.getAttribute("data-caption") !== captionSpan.textContent) {
                     image.setAttribute("data-caption", captionSpan.textContent);
+                }
+                // Float the figure like its image, so the caption gets the image width.
+                figure.classList.toggle("float-start", image.classList.contains("float-start"));
+                if (figure.classList.contains("float-start") && image.style.width) {
+                    figure.style.width = image.style.width;
+                } else {
+                    removeStyle(figure, "width");
                 }
                 if (captionSpan.textContent) {
                     const figcaption = figure.querySelector("figcaption");
@@ -134,8 +135,7 @@ export class CaptionPlugin extends Plugin {
     };
 
     setup() {
-        const figures = [...this.editable.querySelectorAll("figure")]
-            .filter(figure => figure.querySelectorAll("img").length === 1);
+        const figures = this.getSingleImageFigures(this.editable);
         for (const figure of figures) {
             const image = figure.querySelector("img");
             figure.before(image);
@@ -162,8 +162,7 @@ export class CaptionPlugin extends Plugin {
     }
 
     cleanForSave(root) {
-        const figures = [...root.querySelectorAll("figure")]
-            .filter(figure => figure.querySelectorAll("img").length === 1);
+        const figures = this.getSingleImageFigures(root);
         for (const figure of figures) {
             figure.removeAttribute("contenteditable");
             const image = figure.querySelector("img");
@@ -182,6 +181,14 @@ export class CaptionPlugin extends Plugin {
 
     getCaptionId() {
         return "" + Math.floor(Math.random() * Date.now());
+    }
+
+    getSingleImageFigures(root) {
+        return selectElements(root, "figure").filter(
+            (figure) =>
+                figure.querySelectorAll("img").length === 1 &&
+                figure.querySelectorAll("figure:has(img)").length == 0
+        );
     }
 
     hasImageCaption(image) {

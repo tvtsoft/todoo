@@ -229,6 +229,15 @@ export class FormController extends Component {
             });
         });
         onWillDestroy(disposeEffect);
+        let disposeOnlineEffect = () => {};
+        onMounted(() => {
+            disposeOnlineEffect = effect(() => {
+                if (!this.offlinePlugin.isOffline()) {
+                    this.model.root.runPendingOnchanges();
+                }
+            });
+        });
+        onWillDestroy(() => disposeOnlineEffect());
 
         onError((error) => {
             const suggestedCompany = error.data?.context?.suggested_company;
@@ -549,6 +558,10 @@ export class FormController extends Component {
 
     async beforeVisibilityChange() {
         const root = this.model.root;
+        if (!root) {
+            // the listener is active before the first load: nothing to save yet
+            return;
+        }
         const isEditingX2Many = Object.keys(root.activeFields).some((fieldName) => {
             const field = root.fields[fieldName];
             return (
@@ -731,7 +744,10 @@ export class FormController extends Component {
             if (clickParams.special === "save" && this.props.saveRecord) {
                 saved = await this.props.saveRecord(record, clickParams);
             } else {
-                const params = { reload: !(this.env.inDialog && clickParams.close) };
+                const params = {
+                    reload: !(this.env.inDialog && clickParams.close),
+                    canSaveOffline: false,
+                };
                 saved = await record.save(params);
             }
             if (saved !== false) {

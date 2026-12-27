@@ -276,10 +276,7 @@ export class TicketScreen extends Component {
         });
     }
     async onClickReprintAll(order) {
-        const printingChanges = order.lastPrints;
-        if (printingChanges.length) {
-            await this.pos.ticketPrinter.printOrderChanges({ order, opts: printingChanges });
-        }
+        await this.pos.ticketPrinter.printOrderChanges({ order, opts: { explicitReprint: true } });
     }
     async onNextPage() {
         if (this.state.page < this.getNbrPages()) {
@@ -339,7 +336,7 @@ export class TicketScreen extends Component {
     }
     _setToRefundDetail(toRefundDetail, buffer) {
         // When already linked to an order, do not modify the to refund quantity.
-        if (toRefundDetail.destionation_order_id) {
+        if (toRefundDetail.destination_order_uuid) {
             return this.numberBuffer.reset();
         }
 
@@ -501,8 +498,10 @@ export class TicketScreen extends Component {
     }
 
     async onDeleteOrder(order) {
-        await this.pos.onDeleteOrder(order);
-        this.setSelectedOrder(this.pos.getOrder());
+        const isDeleted = await this.pos.onDeleteOrder(order);
+        if (isDeleted && !this.getSelectedOrder()) {
+            this.setSelectedOrder(this.pos.getOrder());
+        }
     }
 
     postRefund(destinationOrder) {}
@@ -764,7 +763,7 @@ export class TicketScreen extends Component {
         let emptyOrderForPartner = null;
         let emptyOrder = null;
         for (const order of this.pos.models["pos.order"].filter(
-            (order) => !order.finalized && !this.pos.syncingOrders.has(order.uuid)
+            (order) => !order.finalized && !this.pos.isOrderSyncing(order, false)
         )) {
             if (order.isEmptyOrder()) {
                 if (order.getPartner() === partner) {

@@ -70,7 +70,7 @@ class HrJob(models.Model):
     alias_id = fields.Many2one(help="Email alias for this job position. New emails will automatically create new applicants for this job position.", groups="hr_recruitment.group_hr_recruitment_interviewer")
     color = fields.Integer("Color Index")
     is_favorite = fields.Boolean(compute='_compute_is_favorite', inverse='_inverse_is_favorite', compute_sql="_compute_sql_is_favorite", compute_sudo=True)
-    favorite_recruiter_ids = fields.Many2many('hr.employee', 'job_favorite_recruiter_rel', 'job_id', 'recruiter_id', default=_get_default_favorite_recruiter_ids)
+    favorite_recruiter_ids = fields.Many2many('hr.employee', 'job_favorite_recruiter_rel', 'job_id', 'recruiter_id')
     interviewer_ids = fields.Many2many(
         "res.users",
         domain="[('share', '=', False), ('company_ids', '=?', company_id)]",
@@ -174,12 +174,13 @@ class HrJob(models.Model):
 
         unfavorited_jobs = favorited_jobs = self.env['hr.job']
         for job in self:
-            if employee in job.favorite_recruiter_ids:
+            if employee in job.sudo().favorite_recruiter_ids:
                 unfavorited_jobs |= job
             else:
                 favorited_jobs |= job
-        favorited_jobs.write({'favorite_recruiter_ids': [Command.link(employee.id)]})
-        unfavorited_jobs.write({'favorite_recruiter_ids': [Command.unlink(employee.id)]})
+        # the user only (un)links its own employee, which it may not be allowed to read
+        favorited_jobs.sudo().write({'favorite_recruiter_ids': [Command.link(employee.id)]})
+        unfavorited_jobs.sudo().write({'favorite_recruiter_ids': [Command.unlink(employee.id)]})
 
     def _compute_sql_is_favorite(self, table):
         employee = self.env.user.employee_id
@@ -334,6 +335,11 @@ class HrJob(models.Model):
     def create(self, vals_list):
         jobs = super().create(vals_list)
         jobs.sudo().interviewer_ids._create_recruitment_interviewers()
+        # the creator's employee is a favorite recruiter of the new jobs, linked with sudo as a
+        # recruitment officer is not always allowed to read the employees
+        jobs_without_favorites = self.browse(job.id for job, vals in zip(jobs, vals_list) if 'favorite_recruiter_ids' not in vals)
+        if jobs_without_favorites:
+            jobs_without_favorites.sudo().favorite_recruiter_ids = self._get_default_favorite_recruiter_ids()
         return jobs
 
     def write(self, vals):
@@ -352,8 +358,8 @@ class HrJob(models.Model):
             self.sudo().interviewer_ids._create_recruitment_interviewers()
 
         # Subscribe the recruiter if it has changed.
-        if "recruiter_id" in vals:
-            for job in self:
+        if "recruiter_id" in vals or "company_id" in vals:
+            for job in self.filtered(lambda job: job.recruiter_id != old_recruiters[job]):
                 to_unsubscribe = [
                     partner
                     for partner in old_recruiters[job].user_partner_id.ids
@@ -372,7 +378,7 @@ class HrJob(models.Model):
         # Since the alias is created upon record creation, the default values do not reflect the current values unless
         # specifically rewritten
         # List of fields to keep synched with the alias
-        alias_fields = {'department_id', 'recruiter_id'}
+        alias_fields = {'department_id', 'recruiter_id', 'company_id'}
         if any(field for field in alias_fields if field in vals):
             for job in self:
                 alias_default_vals = job._alias_get_creation_values().get('alias_defaults', '{}')

@@ -705,6 +705,7 @@ class StockPicking(models.Model):
             raise UserError(_("Changing the operation type of this record is forbidden at this point."))
 
         old_batches = self.batch_id
+        moves_to_sync_final_location = self.env['stock.move']
         if vals.get('picking_type_id'):
             picking_type = self.env['stock.picking.type'].browse(vals.get('picking_type_id'))
             for picking in self:
@@ -712,6 +713,15 @@ class StockPicking(models.Model):
                     picking.name = picking_type.sequence_id.next_by_id()
                     vals['location_id'] = picking_type.default_location_src_id.id
                     vals['location_dest_id'] = picking_type.default_location_dest_id.id
+                    # The final location of moves in an internal picking must be updated
+                    # to the new warehouse to reflect in the forecast.
+                    if picking.picking_type_id.code == picking_type.code:
+                        moves_to_sync_final_location |= picking.move_ids.filtered(
+                            lambda m: m.state not in ('done', 'cancel')
+                            and m.location_dest_usage != 'inventory'
+                            and m.forecasted_location_id
+                            and m.forecasted_location_id.usage == 'internal'
+                        )
         res = super().write(vals)
 
         if vals.get('batch_id'):
@@ -734,6 +744,8 @@ class StockPicking(models.Model):
             after_vals['location_dest_id'] = vals['location_dest_id']
         if after_vals:
             self.move_ids.filtered(lambda move: move.location_dest_usage != 'inventory').write(after_vals)
+        if moves_to_sync_final_location:
+            moves_to_sync_final_location.forecasted_location_id = picking_type.warehouse_id.lot_stock_id
         if vals.get('move_ids'):
             self._autoconfirm_picking()
 
@@ -797,7 +809,7 @@ class StockPicking(models.Model):
         # run scheduler for moves forecasted to not have enough in stock
         self.move_ids.filtered(lambda move: move.state not in ('draft', 'cancel', 'done'))._trigger_scheduler()
 
-        if self.env.user.has_group('stock.group_stock_picking_batch'):
+        if self._is_batch_feature_enabled():
             for picking in self:
                 picking._find_auto_batch()
         return True
@@ -933,8 +945,11 @@ class StockPicking(models.Model):
         # |              ↓                                | return_line.move_id              ↓
         # |       return pick(Add as dest)          return toLink                    return ship(Add as orig)
         # +--------------------------------------------------------------------------------------------------------+
+        location_id = self.location_id or move_id.location_dest_id
         origin_move = move_id.origin_returned_move_id or move_id
-        move_orig_to_link = origin_move.move_dest_ids.returned_move_ids
+        # Only keep the returns that deliver back where this return picks from, so that the
+        # chain never sources the new move from an unrelated location
+        move_orig_to_link = origin_move.move_dest_ids.returned_move_ids.filtered(lambda m: m.location_dest_id._child_of(location_id))
         if not move_id.origin_returned_move_id:
             # link to original move
             move_orig_to_link |= origin_move
@@ -959,7 +974,7 @@ class StockPicking(models.Model):
             'picking_id': self.id,
             'state': 'draft',
             'date': fields.Datetime.now(),
-            'location_id': self.location_id.id or move_id.location_dest_id.id,
+            'location_id': location_id.id,
             'location_dest_id': self.location_dest_id.id or move_id.location_id.id,
             'forecasted_location_id': False,
             'picking_type_id': self.picking_type_id.id,
@@ -993,7 +1008,6 @@ class StockPicking(models.Model):
 
     def _create_return(self):
         self.ensure_one()
-        self.move_ids.move_dest_ids.filtered(lambda m: m.state not in ('done', 'cancel'))._do_unreserve()
         new_picking = self.copy(self._prepare_return_picking_default_values())
 
         new_picking.message_post_with_source(
@@ -1029,7 +1043,10 @@ class StockPicking(models.Model):
                 picking.move_ids.write({'restrict_partner_id': picking.owner_id.id})
                 picking.move_line_ids.write({'owner_id': picking.owner_id.id})
         todo_moves._action_done(cancel_backorder=self.env.context.get('cancel_backorder'))
-        self.write({'date_done': fields.Datetime.now(), 'priority': '0'})
+        # Reuse the done date of the moves: a later now() would shift them when
+        # date_done is propagated to them
+        done_dates = self.move_ids.filtered(lambda m: m.state == 'done').mapped('date')
+        self.write({'date_done': max(done_dates, default=None) or fields.Datetime.now(), 'priority': '0'})
 
         # notify followers when no backorder was created but quantities are incomplete
         if self.env.context.get('cancel_backorder'):
@@ -1096,7 +1113,7 @@ class StockPicking(models.Model):
 
     def _is_single_transfer(self):
         # Overriden for batches.
-        if self.env.user.has_group('stock.group_stock_picking_batch'):
+        if self._is_batch_feature_enabled():
             return len(self) == 1 or len(self.batch_id) == 1
         return len(self) == 1
 
@@ -1244,7 +1261,7 @@ class StockPicking(models.Model):
                 to_assign_ids.update(picking.backorder_ids.ids)
 
             # If batch setting is enabled, auto-batch done pickings' backorders.
-            if self.env.user.has_group('stock.group_stock_picking_batch'):
+            if self._is_batch_feature_enabled():
                 # To avoid inconsistencies, all incorrect pickings must be removed before assigning backorder pickings
                 assignable_pickings = self.env['stock.picking'].browse(to_assign_ids)
                 for picking in assignable_pickings:
@@ -1419,12 +1436,13 @@ class StockPicking(models.Model):
         backorders = self.env['stock.picking']
         bo_to_assign = self.env['stock.picking']
         pickings_to_detach = self.env['stock.picking'].browse(self.env.context.get('pickings_to_detach'))
+        picking2backorder_moves = backorder_moves.grouped('picking_id') if backorder_moves else {}
         for picking in self:
             # Avoid inconsistencies in states of the same batch when validating a single picking in a batch.
             if picking.batch_id and picking.state != 'done' and any(p not in self for p in picking.batch_id.picking_ids - pickings_to_detach):
                 picking.batch_id = None
             if backorder_moves:
-                moves_to_backorder = backorder_moves.filtered(lambda m: m.picking_id == picking)
+                moves_to_backorder = picking2backorder_moves.get(picking, self.env['stock.move'])
             else:
                 moves_to_backorder = picking._get_moves_to_backorder()
             moves_to_backorder._recompute_state()
@@ -2065,6 +2083,15 @@ class StockPicking(models.Model):
             description_items.append(self.location_dest_id.display_name)
         return ', '.join(description_items)
 
+    @api.model
+    def _is_batch_feature_enabled(self):
+        """ Whether the batch/wave feature is enabled. Transfers can be created
+        or reserved on behalf of users who never get the setting's group (e.g.
+        portal or public users confirming an order), so don't only rely on the
+        current user. """
+        return self.env.user.has_group('stock.group_stock_picking_batch') or\
+            self.env['res.groups']._is_feature_enabled('stock.group_stock_picking_batch')
+
     def _find_auto_batch(self):
         self.ensure_one()
         # Check if auto_batch is enabled for this picking.
@@ -2089,12 +2116,12 @@ class StockPicking(models.Model):
             'description': self._get_auto_batch_description(),
             'user_id': self.user_id.id,
         }
+        new_batch = self.env['stock.picking.batch'].sudo().create(new_batch_data)
         possible_pickings = self.env['stock.picking'].search(self._get_possible_pickings_domain())
         for picking in possible_pickings:
-            if self._is_auto_batchable(picking):
-                # Add the picking to the new batch
-                new_batch_data['picking_ids'].append(Command.link(picking.id))
-        new_batch = self.env['stock.picking.batch'].sudo().create(new_batch_data)
+            # Add the compatible pickings to the new batch as long as it respects the batch limits
+            if self._is_auto_batchable(picking) and new_batch._is_picking_auto_mergeable(picking):
+                new_batch.picking_ids |= picking
         if self.picking_type_id.batch_auto_confirm:
             new_batch.action_confirm()
         return new_batch

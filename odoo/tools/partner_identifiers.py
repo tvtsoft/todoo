@@ -2,14 +2,13 @@ from stdnum import (
     ean,
     lei,
 )
-from stdnum.at import uid as at_en
 from stdnum.au import acn as au_acn, abn as au_abn
 from stdnum.be import vat as be_vat
 from stdnum.ch import uid as ch_uid
 from stdnum.dk import cvr as dk_cvr
 from stdnum.ee import registrikood as ee_en
 from stdnum.fi import ytunnus as fi_en
-from stdnum.fr import nir as fr_cn, siret as fr_siret, siren as fr_siren
+from stdnum.fr import siret as fr_siret, siren as fr_siren
 from stdnum.gb import vat as gb_vat
 from stdnum.ie import pps as ie_ppsn
 from stdnum.jp import cn as jp_en
@@ -18,14 +17,21 @@ from stdnum.ma import ice as ma_ice
 from stdnum.no import orgnr as no_en
 from stdnum.ro import cui as ro_cui
 from stdnum.se import orgnr as se_en
+from stdnum.si import maticna as si_en
 
 from odoo.tools.translate import LazyGettext, LazyTranslate
 from odoo.tools.partner_identifier_validation import (
+    NON_DIGIT_RE,
+    ae_tin_validate,
     nl_kvk_validate,
     nl_oin_validate,
     pk_cn_validate,
     sg_uen_validate,
     th_branch_code_validate,
+    it_cuc_validate,
+    at_en_validate,
+    at_steuernummer_validate,
+    hr_en_validate,
 )
 
 from odoo.addons.base.models.res_country import (
@@ -61,8 +67,8 @@ TIN_METADATA = {
         'category': 'VAT',
         'countries': ['AD'],
     },
-    'AE_TIN': {
-        'scheme': '0235',
+    'AE_TRN': {  # 15-digit TRN; the 10-digit TIN (Peppol) is in additional_identifiers
+        'sequence': 10,
         'category': 'TIN',
         'countries': ['AE'],
     },
@@ -477,13 +483,34 @@ TIN_METADATA = {
 }
 
 ADDITIONAL_IDENTIFIERS_METADATA = {
+    'AE_TIN': {  # The first 10 digits of the TRN, deduced from AE_TRN
+        'sequence': 20,
+        'scheme': '0235',
+        'label': _lt('TIN'),
+        'help': _lt('UAE Tax Identification Number. If your business is VAT-registered, this is the first 10 digits of your 15-digit TRN.'),
+        'placeholder': '1001234567',
+        'category': 'TIN',
+        'validation_function': ae_tin_validate,
+        'countries': ['AE'],
+    },
     'AT_EN': {
         'sequence': 10,
         'scheme': '9915',
         'label': _lt('Company ID'),
-        'help': _lt('Austrian company ID number (UID).'),
+        'help': _lt('Austrian Commercial Register Number (Firmenbuchnummer).'),
+        'placeholder': '199081t',
+        'examples': ['123456a'],
         'category': 'EN',
-        'validation_function': at_en.validate,
+        'validation_function': at_en_validate,
+        'countries': ['AT'],
+    },
+    'AT_STEUERNUMMER': {
+        'label': _lt('Steuernummer'),
+        'help': _lt('Austrian Steuernummer/Abgabenkontonummer (FBN).'),
+        'placeholder': '59-119/9013',
+        'examples': ['59-119/9013', '591199013'],
+        'category': 'TIN',
+        'validation_function': at_steuernummer_validate,
         'countries': ['AT'],
     },
     'AU_ACN': {
@@ -613,17 +640,6 @@ ADDITIONAL_IDENTIFIERS_METADATA = {
         'validation_function': fi_en.validate,
         'countries': ['FI', 'AX'],
     },
-    'FR_CN': {
-        'sequence': 200,
-        'scheme': '0240',
-        'label': _lt('France Register of legal persons'),
-        'help': _lt('French national identification number (NIR).'),
-        'placeholder': '295109912611193',
-        'display_optional': 'hide',
-        'validation_function': fr_cn.validate,
-        'category': 'CN',
-        'countries': FR_AND_OVERSEAS_TERRITORIES,
-    },
     'FR_CTC': {
         # EDI specific - French PDP/AP
         'sequence': 30,
@@ -662,11 +678,12 @@ ADDITIONAL_IDENTIFIERS_METADATA = {
         'countries': ['HK'],
     },
     'HR_EN': {
-        **GLN_SHARED_VALS,
         'sequence': 10,
         'label': _lt('Company ID'),
         'help': _lt('Croatian company ID number.'),
+        'placeholder': '33392005961',
         'category': 'EN',
+        'validation_function': hr_en_validate,
         'countries': ['HR'],
     },
     'HU_EN': {
@@ -702,6 +719,14 @@ ADDITIONAL_IDENTIFIERS_METADATA = {
         'countries': ['IE'],
     },
     # Note: 'IT_CODICE' skipped for now, will need a refactor in itself.
+    'IT_CUC': {
+        'label': _lt('CUC'),
+        'help': _lt('CBI CUC code (Codice Univoco CBI) used for electronic banking.'),
+        'placeholder': 'A1B2C3D4',
+        'display_optional': 'hide',
+        'validation_function': it_cuc_validate,
+        'countries': ['IT'],
+    },
     'JP_EN': {
         'sequence': 10,
         'scheme': '0188',
@@ -739,6 +764,15 @@ ADDITIONAL_IDENTIFIERS_METADATA = {
         'label': _lt('Company ID'),
         'help': _lt('Luxembourg business registry number.'),
         'placeholder': 'B123456',
+        'category': 'EN',
+        'countries': ['LU'],
+    },
+    'LU_MAT': {
+        'sequence': 200,
+        'scheme': '0240',
+        'label': _lt('Luxembourg Register of legal persons'),
+        'help': _lt('Luxembourg TIN-like numbers for non-natural persons.'),
+        'placeholder': '12345678911',
         'category': 'EN',
         'countries': ['LU'],
     },
@@ -883,6 +917,14 @@ ADDITIONAL_IDENTIFIERS_METADATA = {
         'validation_function': sg_uen_validate,
         'countries': ['SG'],
     },
+    'SI_EN': {
+        'sequence': 10,
+        'label': _lt('Company ID'),
+        'help': _lt('Slovenian business registration number (matična številka).'),
+        'category': 'EN',
+        'validation_function': si_en.validate,
+        'countries': ['SI'],
+    },
     'SK_EN': {
         'sequence': 10,
         'label': _lt('Company ID'),
@@ -987,9 +1029,9 @@ def get_deduced_identifiers(key, value):
     Example: FR_SIRET => FR_SIREN, BE_VAT => BE_EN.
     """
     deduced = {}
-    if key == 'AT_VAT':
-        deduced['AT_EN'] = get_non_prefixed_identifier('AT', value)
-    if key == 'AU_ACN':
+    if key == 'AE_TRN':
+        deduced['AE_TIN'] = NON_DIGIT_RE.sub('', value)[:10]
+    if key == 'AU_ACN' and au_acn.is_valid(value):
         deduced['AU_ABN'] = au_acn.to_abn(value)
     if key == 'BE_VAT':
         deduced['BE_EN'] = get_non_prefixed_identifier('BE', value)

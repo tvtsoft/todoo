@@ -358,7 +358,7 @@ class TestLoyalty(TransactionCase):
         )
         product = reward.discount_line_product_id
         translations = {"en_US": "Test Discount EN", "fr_FR": "Test Discount FR"}
-        reward.update_field_translations("description", translations)
+        reward._update_field_translations("description", translations)
         product.invalidate_recordset(["name"])
         self.assertEqual(product.with_context(lang="en_US").name, "Test Discount EN")
         self.assertEqual(product.with_context(lang="fr_FR").name, "Test Discount FR")
@@ -395,3 +395,14 @@ class TestLoyalty(TransactionCase):
         self.assertRecordValues(
             card.history_ids.sorted("id"), [{"issued": 100, "used": 0}, {"issued": 0, "used": 60}]
         )
+
+    def test_loyalty_program_copy_with_discount_code(self):
+        program = self.env["loyalty.program"].create({
+            "name": "Test Program",
+            "program_type": "promo_code",
+            "rule_ids": [Command.create({"code": "TEST_CODE"})],
+            "reward_ids": [Command.create({"reward_type": "product"})],
+        })
+        copied_program = program.copy()
+        self.assertTrue(copied_program.rule_ids)
+        self.assertEqual(copied_program.rule_ids.code, "TEST_CODE (copy)")

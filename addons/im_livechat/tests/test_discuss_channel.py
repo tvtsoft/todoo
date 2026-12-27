@@ -1,5 +1,4 @@
 import json
-from datetime import timedelta
 from freezegun import freeze_time
 from markupsafe import Markup
 from unittest.mock import patch
@@ -190,6 +189,7 @@ class TestDiscussChannel(TestImLivechatCommon, TestGetOperatorCommon, MailCase):
             {"channel_id": self.livechat_channel.id},
         )
         channel = self.env["discuss.channel"].browse(data["channel_id"])
+        message = channel.message_post(body="I need help", message_type="comment")
         group = self.env.ref("im_livechat.im_livechat_group_user")
 
         with self.assertBus(
@@ -205,10 +205,11 @@ class TestDiscussChannel(TestImLivechatCommon, TestGetOperatorCommon, MailCase):
                 BusResult(
                     (group, "LOOKING_FOR_HELP"),
                     "mail.record/insert",
-                    Store(bus_channel=group, bus_subchannel="LOOKING_FOR_HELP").add(
-                        channel,
-                        "_store_channel_fields",
-                    )._build_result(),
+                    Store(bus_channel=group, bus_subchannel="LOOKING_FOR_HELP")
+                    .add(channel, "_store_channel_fields")
+                    .add(message, "_store_message_fields")
+                    .add(channel, {"last_message_fetched": True})
+                    ._build_result(),
                 ),
             ],
         ):
@@ -319,19 +320,22 @@ class TestDiscussChannel(TestImLivechatCommon, TestGetOperatorCommon, MailCase):
             "message": "Hello joey, how you doing?",
             "step_type": "text",
         })
-        data = self.make_jsonrpc_request(
-            "/im_livechat/get_session",
-            {
-                "anonymous_name": "Thomas",
-                "chatbot_script_id": chatbot_script.id,
-                "channel_id": self.livechat_channel.id,
-            },
-        )
+        # Simulate a day of inactivity over the end of DST in Europe/Brussels.
+        with freeze_time("2026-10-24 21:00:00"):
+            data = self.make_jsonrpc_request(
+                "/im_livechat/get_session",
+                {
+                    "anonymous_name": "Thomas",
+                    "chatbot_script_id": chatbot_script.id,
+                    "channel_id": self.livechat_channel.id,
+                },
+            )
         channel = self.env["discuss.channel"].browse(data["channel_id"])
-        with freeze_time(fields.Datetime.to_string(fields.Datetime.now() + timedelta(hours=23))):
+        with freeze_time("2026-10-25 20:00:00"):
+            channel.with_context(tz="Europe/Brussels")._gc_bot_only_ongoing_sessions()
             self.assertFalse(channel.livechat_end_dt)
-        with freeze_time(fields.Datetime.to_string(fields.Datetime.now() + timedelta(days=1))):
-            channel._gc_bot_only_ongoing_sessions()
+        with freeze_time("2026-10-25 21:00:00"):
+            channel.with_context(tz="Europe/Brussels")._gc_bot_only_ongoing_sessions()
         self.assertTrue(channel.livechat_end_dt)
 
     def test_expertises_added_from_discuss_are_kept(self):

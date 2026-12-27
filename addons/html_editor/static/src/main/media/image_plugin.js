@@ -11,6 +11,7 @@ import { closestBlock } from "@html_editor/utils/blocks";
 import { fillEmpty } from "@html_editor/utils/dom";
 import { isElementOverlappingAnyFloatingImage } from "@html_editor/utils/dom_info";
 import { ImageAlignSelector } from "./image_align_selector";
+import { getImageFileModel } from "@html_editor/utils/image";
 
 const IMAGE_PADDING = [
     { name: _t("None"), value: 0 },
@@ -183,6 +184,7 @@ export class ImagePlugin extends Plugin {
     }
 
     destroy() {
+        this.fileViewer.close();
         super.destroy();
     }
 
@@ -255,16 +257,19 @@ export class ImagePlugin extends Plugin {
             imageName = p(targetedImg);
             return imageName;
         });
-        const fileModel = {
-            isImage: true,
-            isViewable: true,
-            name: imageName || targetedImg.src,
-            defaultSource: targetedImg.src,
-            downloadUrl: targetedImg.src,
-        };
+        const fileModel = getImageFileModel(targetedImg, imageName || targetedImg.src);
         this.document.getSelection().collapseToEnd();
         this.document.activeElement.blur();
-        this.fileViewer.open(fileModel);
+        const onClose = () => {
+            this.dependencies.selection.focusEditable();
+        };
+        this.fileViewer.open(fileModel, undefined, { onCloseCallback: onClose });
+        Promise.resolve().then(() => {
+            // Clear the selection after editor focus has been restored by
+            // onButtonClick(), otherwise the selection reappears.
+            const selection = this.document.getSelection();
+            selection.removeAllRanges();
+        });
     }
 
     deleteImage() {
@@ -330,12 +335,15 @@ export class ImagePlugin extends Plugin {
 
     setSelectionAroundImage(img) {
         const [anchorNode, anchorOffset, focusNode, focusOffset] = boundariesOut(img);
-        this.dependencies.selection.setSelection({
-            anchorNode,
-            anchorOffset,
-            focusNode,
-            focusOffset,
-        });
+        this.dependencies.selection.setSelection(
+            {
+                anchorNode,
+                anchorOffset,
+                focusNode,
+                focusOffset,
+            },
+            { normalize: false }
+        );
         this.dependencies.selection.focusEditable();
     }
 }

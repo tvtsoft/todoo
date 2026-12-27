@@ -18,30 +18,45 @@ class AccountAccruedOrdersWizard(models.TransientModel):
         price_unit = order_line.price_unit
         if qty_to_invoice > 0:
             amount_currency = order_line.amount_to_invoice_at_date
+            price_unit = amount_currency / qty_to_invoice
             amount = order_line.order_id.currency_id._convert(amount_currency, self.company_id.currency_id, self.company_id)
         else:
-            amount_currency, amount, processed_qty = 0, 0, 0
-            for inv_line in order_line.invoice_lines.filtered(lambda ivl: ivl.move_id.state == 'posted').sorted(reverse=True):
-                amount_currency -= inv_line.price_subtotal
-                amount -= order_line.order_id.currency_id._convert(inv_line.price_subtotal, self.company_id.currency_id, self.company_id)
-                processed_qty += inv_line.quantity
-                if processed_qty >= abs(qty_to_invoice):
-                    break
-            if processed_qty:
-                price_unit = abs(amount / processed_qty)
+            invoiced_amount, invoiced_qty = 0, 0
+            for inv_line in order_line._get_invoice_lines().filtered(lambda ivl: ivl.move_id.state == 'posted'):
+                sign = -inv_line.move_id.direction_sign
+                invoiced_amount += sign * inv_line.price_subtotal
+                invoiced_qty += sign * inv_line.product_uom_id._compute_quantity(inv_line.quantity, order_line.product_uom_id)
+            if invoiced_qty:
+                price_unit = invoiced_amount / invoiced_qty
+            amount_currency = order_line.order_id.currency_id.round(qty_to_invoice * price_unit) if invoiced_qty else 0
+            amount = order_line.order_id.currency_id._convert(amount_currency, self.company_id.currency_id, self.company_id)
         return qty_to_invoice, price_unit, amount, amount_currency
+
+    def _get_accrual_label(self, order_line, price_unit, currency):
+        quantity_invoiced = order_line.qty_invoiced_at_date
+        quantity_delivered = order_line.qty_delivered_at_date
+        if self.env.user.has_group('uom.group_uom'):
+            uom_name = order_line.product_uom_id.name
+            quantity_invoiced = f'{quantity_invoiced} {uom_name}'
+            quantity_delivered = f'{quantity_delivered} {uom_name}'
+        return _(
+            '%(order)s - %(order_line)s; %(quantity_invoiced)s Invoiced, %(quantity_delivered)s Delivered at %(unit_price)s each',
+            order=order_line.order_id.display_name,
+            order_line=ellipsis(order_line.name or order_line.product_id.name, 20),
+            quantity_invoiced=quantity_invoiced,
+            quantity_delivered=quantity_delivered,
+            unit_price=formatLang(self.env, price_unit, currency_obj=currency),
+        )
 
     def _get_accrual_main_line_vals(self, order_lines, accrual_entry_date):
         if order_lines._name != 'sale.order.line':
             return super()._get_accrual_main_line_vals(order_lines, accrual_entry_date)
 
-        display_uom = self.env.user.has_group('uom.group_uom')
         vals_list = []
         counterpart_vals_list = []
         for order_line in order_lines:
             order = order_line.order_id
             product = order_line.product_id.with_company(order.company_id)
-            order_line_label = ellipsis(order_line.name or product.name, 20)
             qty_to_invoice, price_unit, amount, amount_currency = self._get_accrual_qty_price_and_amount(order_line)
 
             if self.company_id.currency_id.is_zero(amount):
@@ -49,20 +64,7 @@ class AccountAccruedOrdersWizard(models.TransientModel):
 
             accounts = product.product_tmpl_id.get_product_accounts(fiscal_pos=order.fiscal_position_id)
             account = accounts['income']
-            quantity_invoiced = order_line.qty_invoiced_at_date
-            quantity_delivered = order_line.qty_delivered_at_date
-            if display_uom:
-                uom_name = order_line.product_uom_id.name
-                quantity_invoiced = f'{quantity_invoiced} {uom_name}'
-                quantity_delivered = f'{quantity_delivered} {uom_name}'
-            label = _(
-                '%(order)s - %(order_line)s; %(quantity_invoiced)s Invoiced, %(quantity_delivered)s Delivered at %(unit_price)s each',
-                order=order.display_name,
-                order_line=order_line_label,
-                quantity_invoiced=quantity_invoiced,
-                quantity_delivered=quantity_delivered,
-                unit_price=formatLang(self.env, price_unit, currency_obj=order.currency_id),
-            )
+            label = self._get_accrual_label(order_line, price_unit, order.currency_id)
             distribution = order_line.analytic_distribution if order_line.analytic_distribution else {}
             revenue_vals = self._get_aml_vals(False, order, amount, amount_currency, account.id, label=label, analytic_distribution=distribution)
 
@@ -84,7 +86,6 @@ class AccountAccruedOrdersWizard(models.TransientModel):
         for order_line in order_lines:
             order = order_line.order_id
             product = order_line.product_id.with_company(order.company_id)
-            order_line_label = ellipsis(order_line.name or product.name, 20)
             if product.valuation != 'real_time' or not product.is_storable:
                 continue
             qty_to_invoice, __, __, __ = self._get_accrual_qty_price_and_amount(order_line)
@@ -110,13 +111,7 @@ class AccountAccruedOrdersWizard(models.TransientModel):
                     continue
                 perpetual_price_unit = sum(cogs_lines.mapped('debit')) / posted_quantity
             perpetual_amount = perpetual_price_unit * qty_to_invoice
-            perpetual_label = _(
-                '%(order)s - %(order_line)s: Goods Delivered not Invoiced (perpetual valuation)',
-                order=order.display_name, order_line=order_line_label,
-            ) if qty_to_invoice > 0 else _(
-                '%(order)s - %(order_line)s: Goods Invoiced not Delivered (perpetual valuation)',
-                order=order.display_name, order_line=order_line_label,
-            )
+            perpetual_label = self._get_accrual_label(order_line, perpetual_price_unit, self.company_id.currency_id)
             vals = self._get_aml_vals(False, order, perpetual_amount, 0.0, stock_valuation_account.id, label=perpetual_label)
             counterpart_vals = self._get_aml_vals(False, order, -perpetual_amount, 0.0, expense_account.id, label=perpetual_label)
             vals['display_type'] = counterpart_vals['display_type'] = 'cogs'

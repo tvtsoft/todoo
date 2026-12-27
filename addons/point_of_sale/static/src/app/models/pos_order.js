@@ -102,7 +102,7 @@ export class PosOrder extends PosOrderAccounting {
     }
 
     get canBeRemovedFromIndexedDB() {
-        return (this.finalized && this.isSynced) || this.state === "cancel";
+        return (this.finalized && !this.isUnsyncedPaid) || this.state === "cancel";
     }
 
     get totalItemQuantity() {
@@ -122,7 +122,8 @@ export class PosOrder extends PosOrderAccounting {
     }
 
     get isUnsyncedPaid() {
-        return this.finalized && !this.isSynced;
+        // An order synced as draft then paid offline has a server id but unsynced payments
+        return this.finalized && (!this.isSynced || this.payment_ids.some((p) => !p.isSynced));
     }
 
     get originalSplittedOrder() {
@@ -351,8 +352,10 @@ export class PosOrder extends PosOrderAccounting {
             const newQty = comboRemainingFree[comboId] - childQty;
             const baseData = { combo_item_id: cLine.combo_item_id };
 
-            if (cLine.attribute_value_ids) {
-                baseData.configuration = { attribute_value_ids: cLine.attribute_value_ids };
+            if (cLine.attribute_value_ids?.length) {
+                baseData.configuration = {
+                    attribute_value_ids: cLine.attribute_value_ids.map((a) => a.id),
+                };
             }
 
             if (newQty >= 0) {
@@ -374,7 +377,7 @@ export class PosOrder extends PosOrderAccounting {
      */
     removeOrderline(line, deep = true) {
         // Remove tip
-        if (this.config.iface_tipproduct && this.config.tip_product_id.id === line.product_id.id) {
+        if (this.config.iface_tipproduct && line.isTipLine()) {
             this.setTip(false);
         }
 
@@ -433,18 +436,20 @@ export class PosOrder extends PosOrderAccounting {
     addPaymentline(payment_method, args = {}) {
         this.assertEditable();
 
-        const { status: canSend, message } = payment_method.getPaymentInterfaceStates();
+        const { status: canSend, message } = payment_method.getPaymentInterfaceStates({
+            order: this,
+        });
         if (!canSend) {
             return { status: false, data: message, size: "sm" };
         }
-        const totalAmountDue = this.getDefaultAmountDueToPayIn(payment_method);
+        const totalAmountDue = this.getDefaultAmountDueToPayIn(payment_method, args.currency);
         const newPaymentLine = this.models["pos.payment"].create({
             pos_order_id: this,
             payment_method_id: payment_method,
             foreign_currency_id: args.currency,
         });
         this.selectPaymentline(newPaymentLine);
-        newPaymentLine.setAmount(totalAmountDue);
+        newPaymentLine.setAmount(totalAmountDue, args.currency);
 
         if ((payment_method.payment_interface && !this.isRefund) || payment_method.useBankQrCode) {
             newPaymentLine.setPaymentStatus("pending");
@@ -1000,8 +1005,10 @@ export class PosOrder extends PosOrderAccounting {
     }
 
     get remainingDueAmount() {
-        const amount = this.hasRemainingDue ? this.remainingDue : this.change;
-        return this.convertAmountToCurrency(amount, this.orderCurrency);
+        if (this.orderCurrency.id === this.currency.id) {
+            return this.hasRemainingDue ? this.remainingDue : this.change;
+        }
+        return this.getRemainingDueCurrency(this.orderCurrency);
     }
 
     get remainingDueLabel() {

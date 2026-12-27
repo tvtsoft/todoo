@@ -1,31 +1,28 @@
+import { DateSection } from "@mail/core/common/date_section";
 import { DiscussSearch } from "@mail/core/public_web/discuss_search";
+import { IsolatedDropdown } from "@mail/core/public_web/messaging_menu/isolated_dropdown";
+import { MessageInCard } from "@mail/core/public_web/messaging_menu/message_in_card";
 import { MessageInDialog } from "@mail/core/public_web/messaging_menu/message_in_dialog";
 import { MessagingMenuEmpty } from "@mail/core/public_web/messaging_menu/messaging_menu_empty";
 import { MessagingMenuItem } from "@mail/core/public_web/messaging_menu/messaging_menu_item";
 import { NotificationItem } from "@mail/core/public_web/notification_item";
 import { htmlToTextContentInline } from "@mail/utils/common/format";
-import { useOnBottomScrolled, useSearch } from "@mail/utils/common/hooks";
+import { useSearch, useVisible } from "@mail/utils/common/hooks";
 import { incrementFn } from "@mail/utils/common/signal";
 
 import { Component, computed, signal, types, useEffect, useProps } from "@odoo/owl";
 
 import { hasTouch, isDisplayStandalone, isIOS } from "@web/core/browser/feature_detection";
-import { Dropdown } from "@web/core/dropdown/dropdown";
 import { _t } from "@web/core/l10n/translation";
 import { normalize } from "@web/core/l10n/utils";
 import { useService } from "@web/core/utils/hooks";
 
-/** Never a submenu of an ancestor Dropdown it's embedded in, even visually/positionally. */
-class IsolatedDropdown extends Dropdown {
-    get hasParent() {
-        return false;
-    }
-}
-
 export class MessagingMenu extends Component {
     static components = {
+        DateSection,
         DiscussSearch,
         IsolatedDropdown,
+        MessageInCard,
         MessagingMenuItem,
         MessagingMenuEmpty,
         NotificationItem,
@@ -49,7 +46,14 @@ export class MessagingMenu extends Component {
         }
         return this.filteredMessages();
     });
+    messagesByDay = computed(() => {
+        const messages = [...this.messages()].sort(
+            (m1, m2) => m2.datetime.toMillis() - m1.datetime.toMillis() || m2.id - m1.id
+        );
+        return Map.groupBy(messages, (message) => message.dateDay);
+    });
     tabContentRef = signal.ref();
+    loadMoreRef = signal.ref();
 
     setup() {
         super.setup();
@@ -88,15 +92,18 @@ export class MessagingMenu extends Component {
             types.signal(types.number()).optional(() => signal(0))
         );
         this.focusSearchInput = incrementFn(this.searchInputAutofocus);
+        this.cards = useProps.static("cards", types.boolean().optional(false));
         this.ui = useService("ui");
         // Bound once so `onClickMessage` is a stable (useProps.static) handler.
         this.onClickMessage = this.onClickMessage.bind(this);
-        useOnBottomScrolled(this.tabContentRef, () =>
-            this.activeTab().loadMore({
-                filter: this.state().selectedFilter,
-                pluginFilters: this.state().activePluginFilters,
-            })
-        );
+        useVisible(this.loadMoreRef, (isVisible) => {
+            if (isVisible) {
+                this.activeTab().loadMore({
+                    filter: this.state().selectedFilter,
+                    pluginFilters: this.state().activePluginFilters,
+                });
+            }
+        });
         // On search term change: update the search state.
         useEffect(() => {
             this.messageSearch.searchTerm = this.state().searchTerm;
@@ -106,6 +113,15 @@ export class MessagingMenu extends Component {
 
     get isEmpty() {
         return !this.messages().length && !this.showPushPermissionRequest;
+    }
+
+    /** Whether the next page loads once the end of the list is visible. */
+    get canLoadMore() {
+        const loadStatus = this.activeTab().getLoadStatus(
+            this.state().selectedFilter,
+            this.state().activePluginFilters
+        );
+        return !this.state().searchTerm && ["idle", "loading"].includes(loadStatus);
     }
 
     get visibleTabs() {

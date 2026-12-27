@@ -38,6 +38,7 @@ import {
     defineParams,
     destroyApp,
     fields,
+    installLanguages,
     models,
     mountView,
     mountViewInDialog,
@@ -369,7 +370,7 @@ test("only external links should always open on a new tab in readonly", async ()
     expect("[name='txt'] p").toHaveText("first");
     for (const link of queryAll("a.external")) {
         expect(link.getAttribute("target")).toBe("_blank");
-        expect(link.getAttribute("rel")).toBe("noreferrer");
+        expect(link.getAttribute("rel")).toBe("noreferrer noopener");
     }
     for (const link of queryAll("a.internal")) {
         expect(link.getAttribute("target")).toBe(null);
@@ -380,7 +381,7 @@ test("only external links should always open on a new tab in readonly", async ()
     expect("[name='txt'] p").toHaveText("second");
     for (const link of queryAll("a.external")) {
         expect(link.getAttribute("target")).toBe("_blank");
-        expect(link.getAttribute("rel")).toBe("noreferrer");
+        expect(link.getAttribute("rel")).toBe("noreferrer noopener");
     }
     for (const link of queryAll("a.internal")) {
         expect(link.getAttribute("target")).toBe(null);
@@ -408,7 +409,7 @@ test("XML-like self-closing elements are fixed in readonly mode", async () => {
     expect(".odoo-editor-editable").toHaveCount(0);
     expect(`[name="txt"] .o_readonly`).toHaveCount(1);
     expect(`[name="txt"] .o_readonly`).toHaveInnerHTML(
-        `<a href="#" target="_blank" rel="noreferrer"></a>outside<a href="#" target="_blank" rel="noreferrer">inside</a>`
+        `<a href="#" target="_blank" rel="noreferrer noopener"></a>outside<a href="#" target="_blank" rel="noreferrer noopener">inside</a>`
     );
 });
 
@@ -1283,6 +1284,42 @@ test("should display overlay on video hover and handle video replacement and rem
     await expectElementCount('div[data-embedded="video"]', 0);
 });
 
+test.tags("mobile");
+test("video options button available on mobile", async () => {
+    await mountView({
+        type: "form",
+        resId: 1,
+        resModel: "partner",
+        arch: `
+            <form>
+                <field name="txt" widget="html"/>
+            </form>`,
+    });
+    setSelectionInHtmlField();
+
+    // Insert video
+    await insertText(htmlEditor, "/video");
+    await waitFor(".o-we-powerbox");
+    await click(".o-we-powerbox .o-we-command-name:contains('Media')");
+    await contains(".modal-body .nav-link:contains('Videos')").click();
+    await waitFor("textarea[id='o_video_text']");
+
+    const input = queryOne("textarea[id='o_video_text']");
+    input.value = "https://www.youtube.com/embed/nbso3NVz3p8?rel=0&autoplay=0";
+    manuallyDispatchProgrammaticEvent(input, "input", {
+        inputType: "insertText",
+    });
+    await waitFor(".o_video_dialog_options", { timeout: 1500 });
+    await click(queryOne(".modal-footer").firstChild);
+    await waitFor("div[data-embedded='video'] iframe");
+
+    await expectElementCount("div[data-embedded='video'] .video-options-button", 1);
+
+    await click("div[data-embedded='video'] .video-options-button");
+    await waitFor(".o-dropdown-item");
+    expect(queryAllTexts(".o-dropdown-item")).toEqual(["Replace", "Remove"]);
+});
+
 test("should preserve vertical video setting when reopening media dialog", async () => {
     const videoId = "nbso3NVz3p8";
     const videoURL = `https://www.youtube.com/watch?v=${videoId}`;
@@ -1327,10 +1364,10 @@ test("should preserve vertical video setting when reopening media dialog", async
 
     // Hover on VideoBlock shows overlay
     await hover(queryOne("div[data-embedded='video']"));
-    await expectElementCount(".video-overlay", 1);
+    await expectElementCount(".video-options-button", 1);
 
-    // Click on overlay and choose Replace
-    await click(".video-overlay button");
+    // Click on video options button and choose Replace
+    await click(".video-options-button");
     await waitFor(".o-dropdown-item");
     expect(queryAllTexts(".o-dropdown-item")[0]).toBe("Replace");
     await click(".o-dropdown-item [data-icon='swap_horiz']");
@@ -1397,6 +1434,38 @@ test("MediaDialog does not contain 'Videos' tab when sanitize = true and embedde
         _name = "sanitize.partner";
 
         txt = fields.Html({ sanitize: true });
+        _records = [{ id: 1, txt: "<p>first sanitize</p>" }];
+    }
+
+    defineModels([SanitizePartner]);
+    await mountView({
+        type: "form",
+        resId: 1,
+        resModel: "sanitize.partner",
+        arch: `
+            <form>
+                <field name="txt" widget="html" options="{'embedded_components': False}"/>
+            </form>`,
+    });
+    setSelectionInHtmlField();
+    await insertText(htmlEditor, "/media");
+    await waitFor(".o-we-powerbox");
+    expect(queryAllTexts(".o-we-command-name")[0]).toBe("Media");
+
+    await press("Enter");
+    await animationFrame();
+    expect(queryAllTexts(".o_select_media_dialog .nav-tabs .nav-item")).toEqual([
+        "Images",
+        "Documents",
+        "Icons",
+    ]);
+});
+
+test("MediaDialog does not contain 'Videos' tab when sanitize = true and sanitize_tags = false", async () => {
+    class SanitizePartner extends models.Model {
+        _name = "sanitize.partner";
+
+        txt = fields.Html({ sanitize: true, sanitize_tags: false });
         _records = [{ id: 1, txt: "<p>first sanitize</p>" }];
     }
 
@@ -2157,7 +2226,7 @@ describe("sandbox", () => {
         expect(readonlyIframe.contentDocument.body.querySelector("p")).toHaveText("first");
         for (const link of readonlyIframe.contentDocument.body.querySelectorAll("a")) {
             expect(link.getAttribute("target")).toBe("_blank");
-            expect(link.getAttribute("rel")).toBe("noreferrer");
+            expect(link.getAttribute("rel")).toBe("noreferrer noopener");
         }
 
         await contains(`.o_pager_next`).click();
@@ -2165,7 +2234,7 @@ describe("sandbox", () => {
         expect(readonlyIframe.contentDocument.body.querySelector("p")).toHaveText("second");
         for (const link of readonlyIframe.contentDocument.body.querySelectorAll("a")) {
             expect(link.getAttribute("target")).toBe("_blank");
-            expect(link.getAttribute("rel")).toBe("noreferrer");
+            expect(link.getAttribute("rel")).toBe("noreferrer noopener");
         }
     });
 
@@ -2849,6 +2918,117 @@ describe("save image", () => {
         await contains(".o_form_button_save").click();
         expect.verifySteps(["web_save: [42]"]);
     });
+
+    test.tags("desktop");
+    test("Attachments added on a new record are sent on save", async () => {
+        const pngData =
+            "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII";
+        Partner._fields.txt = fields.Html({ default: "<p class='test_target'><br></p>" });
+        // x2many of the same model, to discard another record of the model.
+        Partner._fields.line_ids = fields.One2many({ relation: "partner" });
+        // Attachments listed by the media dialog when it is reopened.
+        IrAttachment._records = [
+            {
+                id: 44,
+                name: "44.png",
+                mimetype: "image/png",
+                type: "binary",
+                res_model: "partner",
+                res_id: 0,
+                image_src: `data:image/png;base64,${pngData}`,
+            },
+            {
+                id: 45,
+                name: "45.png",
+                mimetype: "image/png",
+                type: "binary",
+                res_model: "partner",
+                res_id: 0,
+                image_src: `data:image/png;base64,${pngData}`,
+            },
+        ];
+        onRpc("/html_editor/attachment/add_data", async (request) => {
+            const { params } = await request.json();
+            // The pasted image (42) is returned as webp so it also goes through
+            // `saveModifiedImage`. Uploads are named after their id.
+            const [id, mimetype] =
+                params.name === "test_image.png"
+                    ? [42, "image/webp"]
+                    : [parseInt(params.name), "image/png"];
+            return {
+                id,
+                name: params.name,
+                mimetype,
+                image_src: `/web/image/${id}`,
+                access_token: "1234",
+                public: false,
+            };
+        });
+        // Modified copy of the pasted image.
+        onRpc("/html_editor/modify_image/42", () => ({ original: "/web/image/43", id: 43 }));
+        onRpc("/html_editor/attachment/remove", () => ({}));
+        onRpc("ir.attachment", "unlink", () => expect.step("unlink"));
+        onRpc("partner", "web_save", ({ kwargs }) => {
+            const ids = [...kwargs.context.pending_attachment_ids].sort((a, b) => a - b);
+            expect.step(`web_save: ${JSON.stringify(ids)}`);
+        });
+        await mountView({
+            type: "form",
+            resModel: "partner",
+            arch: `
+            <form>
+                <field name="txt" widget="html"/>
+                <field name="line_ids">
+                    <list><field name="name"/></list>
+                    <form><field name="name"/></form>
+                </field>
+            </form>`,
+        });
+        // Paste an image: queued when saved as attachment (42), and its
+        // modified copy is queued too (43).
+        setSelectionInHtmlField(".test_target");
+        pasteFile(htmlEditor, createBase64ImageFile(pngData));
+        await waitFor("img");
+
+        // Upload two images from the media dialog: queued on upload (44, 45).
+        // A single upload is inserted and closes the dialog.
+        for (const name of ["44.png", "45.png"]) {
+            htmlEditor.shared.media.openMediaDialog();
+            await waitFor(".o_select_media_dialog");
+            const fileInput = queryOne(".o_select_media_dialog input.d-none.o_file_input");
+            Object.defineProperty(fileInput, "files", {
+                value: [new File([], name, { type: "image/png" })],
+            });
+            manuallyDispatchProgrammaticEvent(fileInput, "change");
+            await expectElementCount(".o_select_media_dialog", 0);
+        }
+
+        // Reopen the media dialog: it lists the second upload (45) as a pending
+        // attachment of the record. Deleting it removes it from the queue, so
+        // it is not sent on `web_save`.
+        htmlEditor.shared.media.openMediaDialog();
+        await waitFor(".o_select_media_dialog img[title='45.png']");
+        await click(
+            ".o_existing_attachment_cell:has(img[title='45.png']) .o_existing_attachment_remove"
+        );
+        await contains(".modal-footer .btn-danger").click();
+        // The removal succeeded and the image is no longer listed.
+        await expectElementCount(".o_select_media_dialog img[title='45.png']", 0);
+        await contains(".o_select_media_dialog .btn-close").click();
+
+        // Discard a new x2many line: the model hooks are also called for it,
+        // but the pending attachments of the main record must be kept (no
+        // "unlink" step).
+        await contains(".o_field_x2many_list_row_add button").click();
+        await waitFor(".o_dialog .o_form_view");
+        await contains(".o_dialog .o_form_button_cancel").click();
+        await expectElementCount(".o_dialog", 0);
+
+        // On save, the context holds the pasted image, its modified copy and
+        // the kept upload, but not the deleted one.
+        await contains(".o_form_button_save").click();
+        await expect.waitForSteps(["web_save: [42,43,44]"]);
+    });
 });
 
 describe("translatable", () => {
@@ -2880,6 +3060,41 @@ describe("translatable", () => {
         // Click away to remove focus
         await contains(".o_form_label").click();
         expect(".o_field_html .btn.o_field_translate").not.toBeVisible();
+    });
+
+    test("media uploaded in the translation dialog are linked to the translated record", async () => {
+        installLanguages({ en_US: "English", fr_BE: "French (Belgium)" });
+        serverState.lang = "en_US";
+        Partner._fields.txt = fields.Html({ string: "txt", translate: true });
+        onRpc("/html_editor/attachment/add_data", async (request) => {
+            const { params } = await request.json();
+            expect.step(`add_data: ${params.res_model} ${params.res_id}`);
+            return {
+                image_src: "/web/image/44.png",
+                access_token: "1234",
+                public: false,
+            };
+        });
+
+        await mountView({
+            type: "form",
+            resModel: "partner",
+            resId: 1,
+            arch: `<form><field name="txt" widget="html"/></form>`,
+        });
+        await contains(".odoo-editor-editable").click();
+        await contains(".o_field_html .btn.o_field_translate").click();
+        await waitFor(".o_translation_dialog .odoo-editor-editable");
+
+        htmlEditor.shared.media.openMediaDialog();
+        await waitFor(".o_select_media_dialog");
+        const fileInput = queryOne(".o_select_media_dialog input.d-none.o_file_input");
+        Object.defineProperty(fileInput, "files", {
+            value: [new File([], "44.png", { type: "image/png" })],
+        });
+        manuallyDispatchProgrammaticEvent(fileInput, "change");
+        await expectElementCount(".o_select_media_dialog", 0);
+        expect.verifySteps(["add_data: partner 1"]);
     });
 });
 

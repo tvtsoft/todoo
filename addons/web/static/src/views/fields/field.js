@@ -16,7 +16,7 @@ const formatterRegistry = registry.category("formatters");
 const viewRegistry = registry.category("views");
 const fieldRegistry = registry.category("fields");
 
-const validFieldTypes = {
+export const validFieldTypes = {
     binary: { availableOffline: false },
     boolean: { availableOffline: true },
     json: { availableOffline: true },
@@ -416,7 +416,7 @@ export class Field extends Component {
             this.props.readonly ||
             (this.offlinePlugin.isOffline() &&
                 !validFieldTypes[this.props.record.fields[this.props.name].type]
-                    .availableOffline) ||
+                    ?.availableOffline) ||
             false;
 
         let propsFromNode = {};

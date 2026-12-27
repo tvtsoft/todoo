@@ -472,7 +472,7 @@ def human_size(sz: float | str) -> str | typing.Literal[False]:
     if isinstance(sz, str):
         sz=len(sz)
     s, i = float(sz), 0
-    while s >= 1024 and i < len(units)-1:
+    while round(s, 2) >= 1024 and i < len(units) - 1:
         s /= 1024
         i += 1
     return "%0.2f %s" % (s, units[i])
@@ -764,6 +764,11 @@ class lower_logging(logging.Handler):
 
 class MungedTracebackLogRecord(logging.LogRecord):
     def getMessage(self):
+        if self.exc_info:
+            self.exc_text = logging.Formatter.formatException(None, self.exc_info).replace(
+                'Traceback (most recent call last):',
+                '_Traceback_ (most recent call last):',
+            )
         return super().getMessage().replace(
             'Traceback (most recent call last):',
             '_Traceback_ (most recent call last):',

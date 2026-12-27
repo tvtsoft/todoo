@@ -471,6 +471,21 @@ class TestPreview(TransactionCase):
         ])
         self.assertEqual(result['preview'], [['foo', 'bar', 'qux'], ['1', '3', '5'], ['2', '4', '6']])
 
+    def test_xls_multiline_text_in_char_field(self):
+        """ Line breaks in a text cell of an .xls file must be kept as-is
+        when imported in a non-HTML field (they are only converted to <br/>
+        for HTML fields). """
+        file_content = self.file_read('test_import_export/data/test_import_multiline.xls')
+        import_wizard = self.env['base_import.import'].create({
+            'res_model': 'import.preview',
+            'file': file_content,
+            'file_type': 'application/vnd.ms-excel',
+        })
+        result = import_wizard.execute_import(['name', 'somevalue'], [], {'has_headers': True})
+        self.assertFalse(result['messages'])
+        record = self.env['import.preview'].browse(result['ids'])
+        self.assertEqual(record.name, "first line\nsecond line")
+
     def test_xlsx_success(self):
         file_content = self.file_read('test_import_export/data/test_import.xlsx')
         import_wizard = self.env['base_import.import'].create({
@@ -721,6 +736,14 @@ class test_convert_import_data(TransactionCase):
         # Check if the data 5,69 as been correctly parsed.
         self.assertEqual(float(result[0][-1]), 5.69)
         self.assertEqual(str(result[0][-2]), '2017-10-12')
+
+    def test_parse_nested_relational_fields(self):
+        import_wizard = self.env['base_import.import'].create({'res_model': 'import.complex', 'file_type': 'text/csv'})
+        options = {'date_format': '%d/%m/%Y', 'float_decimal_separator': ',', 'float_thousand_separator': '.'}
+        data = [['foo', '5,69', '12,34567', '12/10/2017']]
+        import_fields = ['c', 'parent_id/f', 'parent_id/parent_id/f', 'parent_id/parent_id/d']
+        result = import_wizard._parse_import_data(data, import_fields, options)
+        self.assertEqual([str(value) for value in result[0][1:]], ['5.69', '12.34567', '2017-10-12'])
 
     def test_parse_scientific_notation(self):
         """ Ensure that scientific notation is correctly converted to decimal """
@@ -1261,6 +1284,36 @@ foo3,Invalid Country\n"""),
                     'en_US': ['Test', 'TestEn'],
                     'fr_FR': ['TestFr'],
                 },
+            ],
+        ])
+
+    def test_extract_translation_not_adjacent(self):
+        """ A translated field column without language, followed by other
+        columns before its first language column, must not break extraction.
+        """
+        content = (
+            b'.id,name,normal,name@fr_FR\n'
+            b'1,Test,normal,TestFr\n'
+        )
+        import_wizard = self.env['base_import.import'].create({
+            'res_model': 'import.base.translation',
+            'file': BinaryBytes(content),
+            'file_type': 'text/csv',
+        })
+        data, fields = import_wizard._convert_import_data(
+            ['.id', 'name', 'normal', 'name@fr_FR'],
+            {'quoting': '"', 'separator': ',', 'has_headers': True},
+        )
+
+        self.assertEqual(fields, ['.id', 'name', 'normal'])
+        self.assertEqual(data, [
+            [
+                '1',
+                {
+                    'en_US': ['Test'],
+                    'fr_FR': ['TestFr'],
+                },
+                'normal',
             ],
         ])
 

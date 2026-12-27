@@ -22,6 +22,8 @@ class ResPartner(models.Model):
     is_in_call = fields.Boolean(compute="_compute_is_in_call", groups="base.group_system")
     rtc_session_ids = fields.One2many("discuss.channel.rtc.session", "partner_id")
 
+    _internal_active_idx = models.Index("(active) WHERE partner_share IS NOT TRUE")
+
     @api.depends("rtc_session_ids")
     def _compute_is_in_call(self):
         for partner in self:
@@ -119,7 +121,9 @@ class ResPartner(models.Model):
             ],
         )
         if not with_portal_users:
-            domain &= Domain("user_ids.share", "=", False)
+            # Same as "user_ids.share = False" but the planner starts from res_partner_internal_active_idx
+            # instead of walking the partners by name.
+            domain &= Domain("partner_share", "=", False)
         if channel:
             domain &= Domain("channel_ids", "not in", channel.id)
             if channel.group_public_id:
@@ -145,6 +149,11 @@ class ResPartner(models.Model):
                 [('id', '!=', self.env.user.partner_id.id)],
             ]
         )
+        if not with_portal_users:
+            # The planner otherwise walks every partner by name when the term is short or empty.
+            # sudo: res.users - can read the internal users to start the search from their partners
+            internal_partners = self.env["res.users"].sudo().search_fetch([("share", "=", False)], ["partner_id"])
+            domain &= Domain("id", "in", internal_partners.partner_id.ids)
         selectable_partners = self.search(domain, limit=limit + 1, order="name, id")
         store.add(
             selectable_partners,

@@ -9,7 +9,7 @@ import psycopg2
 from markupsafe import Markup
 
 from odoo import Command, SUPERUSER_ID, _, api, fields, models, tools
-from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.exceptions import AccessError, ConcurrencyError, UserError, ValidationError
 from odoo.fields import Domain
 from odoo.modules.registry import Registry
 from odoo.tools import BinaryBytes, email_normalize, format_list, html_escape
@@ -583,9 +583,35 @@ class DiscussChannel(models.Model):
 
     def action_reset_invitation_uuid(self):
         self.ensure_one()
-        if self.self_member_id.channel_role not in ("admin", "owner"):
+        # sudo: discuss.channel.member - anyone can have access to their own role
+        if self.self_member_id.sudo().channel_role not in ("admin", "owner"):
             raise AccessError(self.env._("Only channel owners or administrators can reset the invite link."))
         self.uuid = self._generate_random_token()
+
+    @api.model
+    def _setup_builtin_channels(self):
+        admin_lang = self.env.ref("base.partner_admin").lang
+        translate_env = self.env(context=dict(self.env.context, lang=admin_lang))
+        channel_general = self.env.ref("mail.channel_all_employees", raise_if_not_found=False)
+        if channel_general and not channel_general.name:
+            channel_general.write({
+                "name": translate_env._("General"),
+                "description": translate_env._(
+                    "A place to connect and exchange news with colleagues across the company.",
+                ),
+            })
+        channel_admin = self.env.ref("mail.channel_admin", raise_if_not_found=False)
+        if channel_admin and not channel_admin.name:
+            channel_admin.write({
+                "name": translate_env._("Administrators"),
+                "description": translate_env._("General channel for administrators."),
+            })
+        welcome_message = self.env.ref("mail.module_install_notification", raise_if_not_found=False)
+        if welcome_message and not welcome_message.body:
+            welcome_message.body = Markup("%s<br/>%s") % (
+                translate_env._("Welcome to the #General channel 🎉"),
+                translate_env._("This is a space for the whole team to connect and share updates."),
+            )
 
     @api.ondelete(at_uninstall=False)
     def _unlink_channel(self):
@@ -594,6 +620,8 @@ class DiscussChannel(models.Model):
             channel._bus_send("discuss.channel/delete", {"id": channel.id})
 
     def write(self, vals):
+        if "name" in vals and not vals["name"] and set(self.mapped("channel_type")) == {"group"}:
+            vals = {**vals, "name": ""}
         if 'channel_type' in vals:
             failing_channels = self.filtered(lambda channel: channel.channel_type != vals.get('channel_type'))
             if failing_channels:
@@ -801,17 +829,9 @@ class DiscussChannel(models.Model):
     def _cron_sync_last_interest_dt(self, batch_size=1000):
         """Drain pending appended ``last_interest_dt`` updates (durable fallback for the post-commit
         sync; also recovers updates whose worker died before the post-commit hook ran).
-
-        Sustained backlog and parallel conflicting posters would otherwise pile up ``ir.cron.trigger``
-        rows (each retry queues its own), so this run first collapses every trigger for this cron and
-        recreates at most one: none if the queue is now empty, immediately if it made progress and a
-        drainable row remains, otherwise in a minute (nothing moved, or only locked channels are left)
-        to let the lock holders release.
         """
         LastInterestUpdate = self.env["discuss.channel.last.interest.update"]
         cron = self.env.ref("mail.ir_cron_discuss_channel_sync_last_interest_dt")
-        with tools.mute_logger('odoo.models.unlink'):
-            self.env["ir.cron.trigger"].search([("cron_id", "=", cron.id)]).unlink()
         channel_ids = LastInterestUpdate.search_fetch([], limit=batch_size).channel_id.ids
         if not channel_ids:
             return
@@ -1151,9 +1171,18 @@ class DiscussChannel(models.Model):
         self.ensure_one()
         return f"call_{self.id}"
 
+    def _has_recording_feature(self):
+        """Mail has no media upload destination; cloud_storage enables it when configured."""
+        return False
+
+    def _has_transcription_feature(self):
+        return False
+
     def _get_recording_address(self):
         """Return the recording callback URL for this channel's active call or None."""
         self.ensure_one()
+        if not (self._has_recording_feature() or self._has_transcription_feature()):
+            return None
         # sudo: discuss.call.history - SFU provisioning needs the current call of this accessible channel.
         call_history = (
             self.env["discuss.call.history"]
@@ -1360,7 +1389,19 @@ class DiscussChannel(models.Model):
         ).add(message, "_store_message_fields")
         if message.channel_id.parent_channel_id:
             store.add(message.channel_id, ["message_count"])
+        self._bus_send_attachment_ownership(message)
         return rdata
+
+    def _bus_send_attachment_ownership(self, message):
+        if not message.attachment_ids:
+            return
+        users = message.author_id.user_ids
+        if message.author_guest_id or any(not user._is_public() for user in users):
+            for bus_channel in (message.author_guest_id or message.author_id)._bus_channels():
+                Store(bus_channel=bus_channel).add(
+                    message.attachment_ids,
+                    "_store_ownership_fields",
+                )
 
     def _notify_by_web_push_prepare_payload(self, message, force_record_name=False):
         payload = super()._notify_by_web_push_prepare_payload(message, force_record_name=force_record_name)
@@ -1480,6 +1521,7 @@ class DiscussChannel(models.Model):
         if partner_ids:
             kwargs["partner_ids"] = self._get_allowed_message_partner_ids(partner_ids)
         super()._message_update_content(message, **kwargs)
+        self._bus_send_attachment_ownership(message)
 
     def _check_can_update_message_content(self, message):
         # Don't call super in this override as we want to ignore the mail.thread behavior completely
@@ -1777,7 +1819,7 @@ class DiscussChannel(models.Model):
             raise UserError(_("A chat should not be created with more than 2 persons. Create a group instead."))
         other_partner = partners - self.env.user.partner_id
         # sudo: discuss.channel - a chat of the current user is not readable while its members are gone
-        channel = self.env["discuss.channel"].sudo().search_fetch(
+        channel = self.env["discuss.channel"].with_context(active_test=False).sudo().search_fetch(
             Domain("member_indices", "=", self._member_indices(partners, self.env["mail.guest"]))
             & Domain("channel_type", "=", "chat"),
         )
@@ -1804,24 +1846,26 @@ class DiscussChannel(models.Model):
         if other_partner and other_partner not in channel.channel_member_ids.partner_id:
             create_members.append(other_data)
         if channel:
+            if not channel.active:
+                channel.action_unarchive()
             if create_members:
                 channel.channel_member_ids = [Command.create(data) for data in create_members]
             channel = channel.with_env(self.env)
             channel._broadcast(self.env.user)
             return channel
         try:
-            with self.env.cr.savepoint():
-                channel = self.create(
-                    {
-                        "channel_member_ids": [Command.create(data) for data in create_members],
-                        "channel_type": "chat",
-                        "last_interest_dt": last_interest_dt,
-                        "name": ", ".join(partners.mapped("name")),
-                    },
-                )
-        except psycopg2.errors.UniqueViolation:
-            # the chat was created concurrently, join it rather than failing on its unique index
-            return self._get_or_create_chat(partners_to)
+            channel = self.create(
+                {
+                    "channel_member_ids": [Command.create(data) for data in create_members],
+                    "channel_type": "chat",
+                    "last_interest_dt": last_interest_dt,
+                    "name": ", ".join(partners.mapped("name")),
+                },
+            )
+        except psycopg2.errors.UniqueViolation as e:
+            # the chat was created concurrently, let the request be retried to join
+            # the chat instead.
+            raise ConcurrencyError("chat created concurrently") from e
         channel._broadcast(partners.with_context(active_test=True).user_ids)
         return channel
 
@@ -1948,6 +1992,15 @@ class DiscussChannel(models.Model):
             partners=message.author_id,
             post_joined_message=False,
         )
+        if message:
+            Store(bus_channel=self).add(message, "_store_message_fields").add(
+                message,
+                lambda res: res.one(
+                    "linkedSubChannel",
+                    ["last_interest_dt", "name", "parent_channel_id"],
+                    value=sub_channel,
+                ),
+            )
         notification = Markup('<div class="o_mail_notification" data-oe-type="thread_creation" data-oe-id="%s"></div>') % sub_channel.id
         self.message_post(
             body=notification, message_type="notification", subtype_xmlid="mail.mt_comment"
@@ -1962,8 +2015,14 @@ class DiscussChannel(models.Model):
         # Build the subquery, we know the model and must inject the same
         # security rules as in the `_search` method. The search is optimized to
         # return a query without executing anything if the model is fixed.
-        domain = Domain('model', '=', self._name) & Domain.custom(
-            to_sql=lambda table: SQL("%s = discuss_channel.id", table.res_id),
+        # ``res_id in`` is copied into the message access rule subquery, which
+        # would otherwise list every readable channel.
+        domain = (
+            Domain("model", "=", self._name)
+            & Domain("res_id", "in", self.ids)
+            & Domain.custom(
+                to_sql=lambda table: SQL("%s = discuss_channel.id", table.res_id),
+            )
         )
         messages_query = messages._search(domain, order='id desc', limit=1)
         sql = SQL(
@@ -1987,6 +2046,7 @@ class DiscussChannel(models.Model):
             return messages
         domain = (
             Domain("model", "=", self._name)
+            & Domain("res_id", "in", self.ids)
             & Domain("needaction", "=", True)
             & Domain.custom(
                 to_sql=lambda table: SQL("%s = discuss_channel.id", table.res_id),

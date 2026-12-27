@@ -465,6 +465,7 @@ export class Composer extends Component {
         return {
             content: this.props.composer.composerHtml,
             placeholder: this.placeholder,
+            allowChecklist: false,
             baseContainers: ["DIV", "P"],
             Plugins: this.ui.isSmall ? MAIL_SMALL_UI_PLUGINS : MAIL_PLUGINS,
             composerPluginDependencies: {
@@ -750,9 +751,7 @@ export class Composer extends Component {
                 }
             }
         }
-        const attachmentIds = isEditing
-            ? message.attachment_ids.map((a) => a.id)
-            : this.props.composer.attachments.map((attachment) => attachment.id);
+        const attachmentIds = this.props.composer.attachments.map((attachment) => attachment.id);
         let default_body = this.props.composer.composerHtml;
         if (!isEditing) {
             if (isHtmlEmpty(default_body)) {
@@ -851,6 +850,12 @@ export class Composer extends Component {
     }
 
     async onClickFullComposer(ev) {
+        if (this.props.composer.attachments.some(({ uploading }) => uploading)) {
+            this.notification.add(_t("Please wait while the file is uploading."), {
+                type: "warning",
+            });
+            return;
+        }
         const { action, options } = await this.onClickFullComposerGetAction();
         await this.env.services.action.doAction(action, options);
         this.state.isFullComposerOpen = true;
@@ -888,12 +893,15 @@ export class Composer extends Component {
                 return;
             }
             this.state.active = false;
-            await cb(trimEmptyBlocksAround(this.props.composer.composerHtml));
+            try {
+                await cb(trimEmptyBlocksAround(this.props.composer.composerHtml));
+            } finally {
+                this.state.active = true;
+            }
             if (this.props.onPostCallback) {
                 this.props.onPostCallback();
             }
             this.clear();
-            this.state.active = true;
             this.ref()?.focus();
         }
     }

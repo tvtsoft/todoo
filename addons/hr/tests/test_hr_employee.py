@@ -134,6 +134,18 @@ class TestHrEmployee(TestHrCommon):
         with mute_logger('odoo.sql_db'), self.assertRaises(NotNullViolation):
             self.res_users_hr_officer.tz = False
 
+    def test_employee_timezone_change_with_linked_user(self):
+        """ An officer changing the timezone of another user's employee updates the user, without
+        needing write access on users. A user who can't edit the employee still can't change it. """
+        self.user_without_image.tz = 'Africa/Cairo'
+        self.employee_without_image.with_user(self.res_users_hr_officer).tz = 'Europe/London'
+        self.assertEqual(self.user_without_image.tz, 'Europe/London')
+
+        internal_user = new_test_user(self.env, login='tz_internal', groups='base.group_user')
+        with self.assertRaises(AccessError):
+            self.employee_without_image.with_user(internal_user).tz = 'Asia/Tokyo'
+        self.assertEqual(self.user_without_image.tz, 'Europe/London')
+
     def test_employee_from_user(self):
         _tz = 'Pacific/Apia'
         _tz2 = 'America/Tijuana'
@@ -316,6 +328,26 @@ class TestHrEmployee(TestHrCommon):
         self.assertFalse(employee_A.work_contact_id)
         self.assertEqual(employee_B.work_contact_id, user.partner_id)
 
+    def test_hr_manager_link_employee_to_user(self):
+        """
+            An HR manager can link an employee to an internal user even
+            without the rights to write on users/partners.
+        """
+        hr_manager = new_test_user(self.env, login='hrm', groups='base.group_user,hr.group_hr_manager', name='HR Manager', email='hrm@example.com')
+        user = self.env['res.users'].create({
+            'name': 'Test',
+            'login': 'test',
+            'email': 'test@example.com',
+        })
+        employee = self.env['hr.employee'].create({
+            'name': 'Employee',
+            'work_email': 'employee@example.com',
+        })
+        with Form(employee.with_user(hr_manager)) as employee_form:
+            employee_form.user_id = user
+        self.assertEqual(employee.work_contact_id, user.partner_id)
+        self.assertEqual(employee.work_email, 'test@example.com')
+
     def test_availability_user_infos_employee(self):
         """ Ensure that all the user infos needed to display the avatar popover card
             are available on the model hr.employee.
@@ -428,6 +460,25 @@ class TestHrEmployee(TestHrCommon):
         new_employee = user.employee_ids
         self.assertEqual(new_employee.work_contact_id, user.partner_id)
         self.assertEqual(new_employee.user_id, user)
+
+    def test_change_work_email_after_removing_user(self):
+        """ The partner of a user removed from the employee is kept, but changing the work email or phone of
+            the employee doesn't change the ones of the user. """
+        user = self.env['res.users'].create({
+            'name': 'Test User',
+            'login': 'test_user',
+            'email': 'user@example.com',
+        })
+        employee = self.env['hr.employee'].create({
+            'name': 'Test User - employee',
+            'user_id': user.id,
+        })
+        employee.user_id = None
+        employee.write({'work_email': 'employee@example.com', 'work_phone': '+32 470 00 00 00'})
+        self.assertEqual(employee.work_contact_id, user.partner_id)
+        self.assertEqual(employee.work_email, 'employee@example.com')
+        self.assertEqual(user.email, 'user@example.com')
+        self.assertFalse(user.partner_id.phone)
 
     def test_change_user_on_employee_multi_company(self):
         """
@@ -593,10 +644,11 @@ class TestHrEmployee(TestHrCommon):
         self.assertTrue(self.employee.resource_calendar_id, self.employee.resource_id.calendar_id)
         old_calendar = self.employee.resource_calendar_id
         old_version = self.employee.version_id
-        old_version.date_version = old_version.date_version - relativedelta(days=1)
+        today = fields.Date.context_today(self.employee)
+        old_version.date_version = today - relativedelta(days=1)
         self.employee.resource_calendar_id = calendar
         self.assertEqual(self.employee.resource_id.calendar_id, calendar)
-        version = self.employee.create_version({'resource_calendar_id': old_calendar.id, 'date_version': fields.Date.today()})
+        version = self.employee.create_version({'resource_calendar_id': old_calendar.id, 'date_version': today})
         self.assertEqual(self.employee.current_version_id, version)
         self.assertNotEqual(self.employee.current_version_id, old_version)
         self.assertEqual(self.employee.resource_calendar_id, old_calendar)
@@ -915,6 +967,29 @@ class TestHrEmployee(TestHrCommon):
                 self.assertEqual(employees.ids, [absent_user.employee_ids.id])
             if presence_state == 'out_of_working_hour':
                 self.assertEqual(employees.ids, [out_working_emp.id])
+
+    def test_unusual_days_historical_flexible_calendar(self):
+        flex_calendar = self.env['resource.calendar'].create({
+            'name': 'Flexible Calendar',
+            'calendar_type': 'undefined',
+        })
+        employee = self.env['hr.employee'].create({
+            'name': 'Test Employee',
+            'date_version': date(2025, 1, 1),
+            'contract_date_start': date(2025, 1, 1),
+            'contract_date_end': date(2025, 10, 31),
+            'resource_calendar_id': flex_calendar.id,
+            'tz': 'UTC',
+        })
+        employee.create_version({
+            'date_version': date(2025, 11, 1),
+            'resource_calendar_id': self.env.ref('resource.resource_calendar_std').id,
+        })
+
+        days = employee._get_unusual_days('2025-01-01 00:00:00', '2025-12-31 23:59:59')
+
+        self.assertFalse(days['2025-01-04'])  # Flexible Saturday
+        self.assertTrue(days['2025-11-08'])   # Fixed Saturday
 
     def test_exclude_archived_employees_from_direct_subordinate_filter(self):
         """ Test that archived subordinates aren't included when searching on child_ids. """

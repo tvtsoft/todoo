@@ -3,7 +3,8 @@
 import logging
 
 
-from odoo import api, fields, models, Command
+from odoo import _, api, fields, models
+from odoo.exceptions import AccessError
 from odoo.addons.google_calendar.utils.google_calendar_service import GoogleCalendarService, InvalidSyncToken
 from odoo.addons.google_calendar.models.google_sync import google_calendar_token
 from odoo.addons.google_account.models import google_service
@@ -99,6 +100,7 @@ class ResUsers(models.Model):
         synced_events = self.env['calendar.event']
 
         events_by_calendar = {}
+        full_sync_by_calendar = {}
 
         # Google -> Odoo
         # Fetch events for all calendars before processing them.
@@ -107,6 +109,7 @@ class ResUsers(models.Model):
                 continue
 
             events, default_reminders, full_sync = self._sync_request(calendar_service, calendar)
+            full_sync_by_calendar[calendar] = full_sync
             events = self._sync_google_calendar_filter_remote_events(events)
             if not events:
                 continue
@@ -119,7 +122,6 @@ class ResUsers(models.Model):
                 'events': normal_events,
                 'recurrences': recurrences,
                 'default_reminders': default_reminders,
-                'full_sync': full_sync,
             }
 
         # When moving an event from one calendar to another, Google will send a cancellation event for the
@@ -167,7 +169,7 @@ class ResUsers(models.Model):
         for calendar in self.env.user.calendar_ids:
             if calendar.user_access_role not in ['owner', 'writer'] or not calendar.google_sync_enabled:
                 continue
-            full_sync = events_by_calendar.get(calendar.id, {}).get('full_sync', False)
+            full_sync = full_sync_by_calendar.get(calendar, False)
             send_updates = not full_sync
             recurrences = self.env['calendar.recurrence']._get_records_to_sync(calendar, full_sync=full_sync)
             recurrences -= synced_recurrences
@@ -243,7 +245,8 @@ class ResUsers(models.Model):
         self.env.user.res_users_settings_id.write({
             'google_calendar_sync_token': False,
         })
-        self.env.user.calendar_ids.write({
+        # sudo needed to allow writing fields outside `_get_writeable_fields` even for the owner
+        self.env.user.calendar_user_ids.sudo().write({
             'google_sync_token': False,
         })
         # Unlink all calendars that have not been imported and don't belong to any other user.
@@ -258,9 +261,15 @@ class ResUsers(models.Model):
         self.env['calendar.event']._restart_google_sync()
 
     def unpause_google_synchronization(self):
+        # Database-wide setting
+        if not self.env.is_system():
+            raise AccessError(_("Only administrators can pause or resume the synchronization."))
         self.env['ir.config_parameter'].sudo().set_bool("google_calendar_sync_paused", False)
 
     def pause_google_synchronization(self):
+        # Database-wide setting
+        if not self.env.is_system():
+            raise AccessError(_("Only administrators can pause or resume the synchronization."))
         self.env['ir.config_parameter'].sudo().set_bool("google_calendar_sync_paused", True)
 
     @api.model

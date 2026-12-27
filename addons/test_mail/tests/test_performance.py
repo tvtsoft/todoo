@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from odoo import Command, fields
 from odoo.addons.bus.tests.common import BusResult
+from odoo.addons.mail.models import mail_message as mail_message_module
 from odoo.addons.mail.tests.common import MailCommon, mail_new_test_user
 from odoo.addons.mail.tools.discuss import Store
 from odoo.tests import Form, RecordCapturer, tagged, users, warmup
@@ -345,7 +346,7 @@ class TestBaseAPIPerformance(BaseMailPerformance):
             # voip module read activity_type during create leading to one less query in enterprise on action_feedback
             _category = activity.activity_type_id.category
 
-        with self.assertQueryCount(admin=13, employee=12):  # tm: 10 / 10
+        with self.assertQueryCount(admin=13, employee=13):  # tm: 10 / 10
             activity.action_feedback(feedback='Zizisse Done !')
 
     @warmup
@@ -414,7 +415,7 @@ class TestBaseAPIPerformance(BaseMailPerformance):
 
         record.write({'name': 'Dupe write'})
 
-        with self.assertQueryCount(admin=15, employee=14):  # tm: 12 / 12
+        with self.assertQueryCount(admin=15, employee=15):  # tm: 12 / 12
             record.action_close('Dupe feedback')
 
         self.assertEqual(record.activity_ids, self.env['mail.activity'])
@@ -440,7 +441,7 @@ class TestBaseAPIPerformance(BaseMailPerformance):
 
         record.write({'name': 'Dupe write'})
 
-        with self.assertQueryCount(admin=17, employee=16):  # tm: 14 / 14
+        with self.assertQueryCount(admin=17, employee=17):  # tm: 14 / 14
             record.action_close('Dupe feedback', attachment_ids=attachments.ids)
 
         # notifications
@@ -1429,7 +1430,11 @@ class TestMailAccessPerformance(BaseMailPerformance):
         self.env.transaction.invalidate_access_cache()
         profile = self.profile() if self.warm else nullcontext()
         with self.assertQueryCount(employee=5), profile:
-            found = self.activities.with_env(self.env).search([('summary', 'ilike', 'TestActivity')])
+            found = self.activities.with_env(self.env).search([
+                # 'summary' has restricted allow_sudo_search
+                ('res_model', 'in', self.activities.mapped('res_model')),
+                ('summary', 'ilike', 'TestActivity'),
+            ])
         self.assertEqual(found, self.activities - self.activities_emp_nope)
 
     @users('employee')
@@ -1450,6 +1455,7 @@ class TestMailAccessPerformance(BaseMailPerformance):
     @users('employee')
     @warmup
     def test_message_search(self):
+        self.patch(mail_message_module, "MAX_SEARCH_LIMIT", len(self.messages) + 1)
         self.env.invalidate_all()
         self.env.transaction.invalidate_access_cache()
         # queries
@@ -1459,7 +1465,11 @@ class TestMailAccessPerformance(BaseMailPerformance):
         # recheck condition: 1
         profile = self.profile() if self.warm else nullcontext()
         with self.assertQueryCount(employee=6), profile:
-            found = self.messages.with_env(self.env).search([('body', 'ilike', 'Posting on ')])
+            found = self.messages.with_env(self.env).search([
+                # 'body' has restricted allow_sudo_search
+                ('model', 'in', self.messages.mapped('model')),
+                ('body', 'ilike', 'Posting on '),
+            ])
         self.assertEqual(found, self.messages - self.messages_emp_nope)
 
 

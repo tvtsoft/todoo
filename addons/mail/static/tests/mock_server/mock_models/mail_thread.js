@@ -609,7 +609,12 @@ export class MailThread extends models.ServerModel {
         return false;
     }
 
-    _store_thread_fields(res, { request_list = [] } = {}) {
+    _store_model_name_fields(res) {
+        res.attr("modelName", () => this.env[this._name]._description ?? this._name);
+        res.attr("display_name");
+    }
+
+    _store_thread_fields(res, { chatter_fields = false, request_list = [] } = {}) {
         /** @type {import("mock_models").IrAttachment} */
         const IrAttachment = this.env["ir.attachment"];
         /** @type {import("mock_models").MailActivity} */
@@ -638,6 +643,7 @@ export class MailThread extends models.ServerModel {
         }
         if (request_list.includes("attachments")) {
             res.many("attachments", "_store_attachment_fields", {
+                fields_params: { chatter_fields },
                 value: (t) =>
                     IrAttachment.browse(
                         IrAttachment._filter([

@@ -498,7 +498,7 @@ class SurveyQuestion(models.Model):
 
         # Answer validation (if properly defined)
         # Length of the answer must be in a range
-        if self.validation_required:
+        if self.validation_required and self.validation_length_max:
             if not (self.validation_length_min <= len(answer) <= self.validation_length_max):
                 return {self.id: self.validation_error_msg or _('The answer you entered is not valid.')}
         return {}
@@ -557,12 +557,19 @@ class SurveyQuestion(models.Model):
         if valid_answers_count > 1 and self.question_type == 'simple_choice':
             return {self.id: _('For this question, you can only select one answer.')}
 
+        if not self._are_valid_answers(answers, self.suggested_answer_ids):
+            return {self.id: _('The answer you entered is not valid.')}
+
         return {}
 
     def _validate_matrix(self, answers):
         # Validate that each line has been answered
         if self.constr_mandatory and len(self.matrix_row_ids) != len(answers):
             return {self.id: self.constr_error_msg or _('This question requires an answer.')}
+        if not self._are_valid_answers(answers, self.matrix_row_ids) or any(
+                not self._are_valid_answers(row_answers, self.suggested_answer_ids)
+                for row_answers in answers.values()):
+            return {self.id: _('The answer you entered is not valid.')}
         return {}
 
     def _validate_scale(self, answer):
@@ -571,6 +578,14 @@ class SurveyQuestion(models.Model):
                 and not answer:
             return {self.id: self.constr_error_msg or _('This question requires an answer.')}
         return {}
+
+    def _are_valid_answers(self, answer_ids, question_answers):
+        try:
+            answer_ids = [int(answer_id) for answer_id in answer_ids]
+            unique_ids = set(answer_ids)
+            return len(unique_ids) == len(answer_ids) and unique_ids <= set(question_answers.ids)
+        except (TypeError, ValueError):
+            return False
 
     def _index(self):
         """We would normally just use the 'sequence' field of questions BUT, if the pages and questions are
@@ -617,6 +632,7 @@ class SurveyQuestion(models.Model):
     def _prepare_statistics(self, user_input_lines):
         """ Compute statistical data for questions by counting number of vote per choice on basis of filter """
         all_questions_data = []
+        question2user_input_lines = user_input_lines.grouped('question_id')
         for question in self:
             question_data = {'question': question, 'is_page': question.is_page}
 
@@ -625,7 +641,7 @@ class SurveyQuestion(models.Model):
                 continue
 
             # fetch answer lines, separate comments from real answers
-            all_lines = user_input_lines.filtered(lambda line: line.question_id == question)
+            all_lines = question2user_input_lines.get(question, self.env['survey.user_input.line'])
             if question.question_type in ['simple_choice', 'multiple_choice', 'matrix']:
                 answer_lines = all_lines.filtered(
                     lambda line: line.answer_type == 'suggestion' or (

@@ -126,6 +126,13 @@ class BasePartnerMergeAutomaticWizard(models.TransientModel):
 
         relations = self._get_fk_on(self.env[model]._table)
 
+        tables = {table for table, _column in relations}
+        cached_models = {
+            model_cls._table: self.env[model_name]
+            for model_name, model_cls in self.env.registry.items()
+            if model_cls._table in tables and model_cls._clear_cache_name
+        }
+
         # this guarantees cache consistency
         self.env.invalidate_all()
 
@@ -193,6 +200,9 @@ class BasePartnerMergeAutomaticWizard(models.TransientModel):
                         column=column_sql,
                         src_record_ids=src_records.ids,
                     ))
+
+            if (cached_model := cached_models.get(table)) is not None and column in cached_model._clear_cache_on_fields:
+                self.env.transaction.invalidate_ormcache(cached_model._clear_cache_name)
 
     @api.model
     def _update_reference_fields_generic(self, referenced_model, src_records, dst_record, additional_update_records=None):
@@ -430,16 +440,20 @@ class BasePartnerMergeAutomaticWizard(models.TransientModel):
             :param src_partners: merge source res.partner recordset (does not include destination one)
             :param dst_partner: record of destination res.partner
         """
-        all_src_accounts = src_partners.bank_ids
+        all_src_accounts = src_partners.with_context(active_test=False).bank_ids
+        dst_accounts = dst_partner.with_context(active_test=False).bank_ids
 
         for src_account in all_src_accounts:
-            duplicate_account = dst_partner.bank_ids.filtered(lambda a: a.sanitized_account_number == src_account.sanitized_account_number)
+            duplicate_account = dst_accounts.filtered(lambda a: a.sanitized_account_number == src_account.sanitized_account_number)
             if duplicate_account:
+                if src_account.active and not duplicate_account.active:
+                    duplicate_account.active = True
                 self._update_foreign_keys_generic('res.partner.bank', src_account, duplicate_account)
                 self._update_reference_fields_generic('res.partner.bank', src_account, duplicate_account)
                 src_account.sudo().unlink()
             else:
                 src_account.sudo().write({'partner_id': dst_partner.id})
+                dst_accounts |= src_account
 
     def _merge(self, partner_ids, dst_partner=None, extra_checks=True):
         """ private implementation of merge partner

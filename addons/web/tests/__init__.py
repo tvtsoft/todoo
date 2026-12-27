@@ -16,6 +16,7 @@ from . import test_session_info
 from . import test_assets
 from . import test_login
 from . import test_web_read
+from . import test_web_save_offline
 from . import test_web_search_read
 from . import test_web_unlink
 from . import test_domain
@@ -30,3 +31,4 @@ from . import test_perf_load_menu
 from . import test_pivot_export
 from . import test_res_partner_properties
 from . import test_action
+from . import test_web_save

@@ -431,6 +431,20 @@ class TestAccountJournalDashboard(TestAccountJournalDashboardCommon):
         self.assertEqual(dashboard_data.get('misc_operations_balance', 0), None)
         self.assertEqual(dashboard_data.get('misc_class', ''), 'text-warning')
 
+    def test_current_statement_balance_allowed_companies(self):
+        branch = self.env['res.company'].create({'name': 'Branch', 'parent_id': self.env.company.id})
+        self.env.user.company_ids |= branch
+        bank_journal = self.company_data['default_journal_bank']
+        self.env['account.bank.statement.line'].create({
+            'journal_id': bank_journal.id,
+            'amount': 100,
+            'payment_ref': 'test',
+        })
+        self.env.flush_all()
+        branch_journal = bank_journal.with_context(allowed_company_ids=branch.ids)
+        self.assertEqual(branch_journal.current_statement_balance, 0)
+        self.assertEqual(branch_journal.with_company(self.env.company).current_statement_balance, 100)
+
     def test_to_check_posted(self):
         """We want to only have the information on posted moves"""
         journal = self.env['account.journal'].create({
@@ -615,3 +629,63 @@ class TestAccountJournalDashboard(TestAccountJournalDashboardCommon):
             'is_invoice_layout_card': True,
             'name': 'Setup Your Invoice Layout',
         }])
+
+    @freeze_time("2025-01-22")
+    def test_cashflow_kpi_liquidity_lines_only(self):
+        """ Test that counterpart lines on payable accounts (such as lines from a
+        bill and a partial vendor credit note reconciled on the same bank transaction)
+        are not included in the cashflow KPI calculation.
+        """
+        bank_journal = self.company_data['default_journal_bank']
+        payable_account = self.company_data['default_account_payable']
+
+        self.env['account.bank.statement.line'].create({
+            'journal_id': bank_journal.id,
+            'amount': -800.0,
+            'date': '2025-01-15',
+            'line_ids': [
+                Command.create({
+                    'name': 'Bank line',
+                    'account_id': bank_journal.default_account_id.id,
+                    'balance': -800.0,
+                }),
+                Command.create({
+                    'name': 'Bill counterpart',
+                    'account_id': payable_account.id,
+                    'balance': 1000.0,
+                }),
+                Command.create({
+                    'name': 'Credit note counterpart',
+                    'account_id': payable_account.id,
+                    'balance': -200.0,
+                }),
+            ],
+        })
+
+        kpi_amount = self.env['account.journal']._get_cashflow_kpi_amount()
+        self.assertEqual(kpi_amount, -800.0)
+
+    def test_to_check_purchase_journal(self):
+        """Vendor bills marked To Review must appear as positive on the dashboard, like To Pay and Late."""
+        journal = self.company_data['default_journal_purchase']
+        currency = journal.currency_id or self.env.company.currency_id
+        bill = self.env['account.move'].create({
+            'move_type': 'in_invoice',
+            'journal_id': journal.id,
+            'partner_id': self.partner_a.id,
+            'invoice_date': '2026-01-01',
+            'invoice_line_ids': [
+                Command.create({
+                    'product_id': self.product_a.id,
+                    'quantity': 1,
+                    'price_unit': 800,
+                    'tax_ids': [],
+                }),
+            ],
+        })
+        bill.action_post()
+        bill.review_state = 'todo'
+
+        dashboard_data = journal._get_journal_dashboard_data_batched()[journal.id]
+        self.assertEqual(dashboard_data['number_to_check'], 1)
+        self.assertEqual(dashboard_data['to_check_balance'], currency.format(800))

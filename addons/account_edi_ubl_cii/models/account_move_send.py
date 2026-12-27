@@ -229,12 +229,15 @@ class AccountMoveSend(models.AbstractModel):
         writer.add_attachment('factur-x.xml', xml_facturx, subtype='text/xml', afrelationship='/Alternative')
 
         # PDF-A.
+        # An explicit facturx/zugferd format must always be PDF/A-3, whatever the company country is
         if ((invoice_data.get('ubl_cii_xml_options', {}).get('ubl_cii_format') in ('facturx', 'zugferd')
-                or (invoice.commercial_partner_id.country_code in ('FR', 'DE')
-                    and not invoice.commercial_partner_id._get_additional_identifier('DE_LTW')))
-            and invoice.country_code in ('FR', 'DE')
-            and not writer.is_pdfa
-        ):
+                or (
+                    invoice.commercial_partner_id.country_code in ('FR', 'DE')
+                    and not invoice.commercial_partner_id._get_additional_identifier('DE_LTW')
+                    and invoice.country_code in ('FR', 'DE')
+                ))
+                and not writer.is_pdfa
+            ):
             try:
                 writer.convert_to_pdfa()
             except Exception:
@@ -299,6 +302,9 @@ class AccountMoveSend(models.AbstractModel):
         edi_model._add_invoice_config_vals(vals)
         nsmap = edi_model._get_document_nsmap(vals)
 
+        document_description = edi_model._get_document_description()
+        document_description_node = {'_text': document_description} if document_description else None
+
         attachments_to_embed = [
             {
                 'filename': attachment.name,
@@ -315,6 +321,7 @@ class AccountMoveSend(models.AbstractModel):
             'raw': bytes(pdf_values['raw']),
             'mimetype': pdf_values['mimetype'],
             'document_type_node': doc_type_code_node,
+            'document_description_node': document_description_node,
         })
 
         for attachment_values in attachments_to_embed:
@@ -322,6 +329,7 @@ class AccountMoveSend(models.AbstractModel):
                 '_tag': 'cac:AdditionalDocumentReference',
                 'cbc:ID': {'_text': attachment_values['filename']},
                 'cbc:DocumentTypeCode': attachment_values.get('document_type_node'),
+                'cbc:DocumentDescription': attachment_values.get('document_description_node'),
                 'cac:Attachment': {
                     'cbc:EmbeddedDocumentBinaryObject': {
                         '_text': base64.b64encode(attachment_values['raw']).decode(),

@@ -149,8 +149,8 @@ class ProductProduct(models.Model):
         self.outgoing_qty = 0.0
         self.virtual_available = 0.0
         self.free_qty = 0.0
-        for product in products:
-            product.with_context(skip_qty_available_update=True).update({key: val for key, val in res[product.id].items() if val})
+        for product in products.with_context(skip_qty_available_update=True):
+            product.update({key: val for key, val in res[product.id].items() if val})
 
     def _compute_quantities_dict(self, lot_id, owner_id, package_id, from_date=False, to_date=False):
         domain_quant_loc, domain_move_in_loc, domain_move_out_loc, domain_move_in_loc_done, domain_move_out_loc_done = self._get_domain_locations()
@@ -286,6 +286,8 @@ class ProductProduct(models.Model):
                     warehouse = self.env['stock.warehouse'].search(
                         [('company_id', '=', self.env.company.id)], limit=1
                     )
+                if not warehouse:
+                    warehouse._warehouse_redirect_warning()
                 self.env['stock.quant'].with_context(inventory_mode=True, from_inverse_qty=True).create({
                     'product_id': product.id,
                     'location_id': warehouse.lot_stock_id.id,
@@ -684,14 +686,18 @@ class ProductProduct(models.Model):
 
     def action_product_forecast_report(self):
         self.ensure_one()
-        if not self.env.user._get_default_warehouse_id():
+        warehouse = self.env.user._get_default_warehouse_id()
+        if not warehouse:
+            # If more than one company is selected, we also display their warehouse so check these as well.
+            warehouse = self.env['stock.warehouse'].search([('company_id', 'in', self.env.context.get('allowed_company_ids', []))], limit=1)
+        if not warehouse:
             self.env['stock.warehouse']._warehouse_redirect_warning()
         action = self.env["ir.actions.actions"]._for_xml_id("stock.stock_forecasted_product_product_action")
         return action
 
     def write(self, vals):
         if 'active' in vals:
-            self.filtered(lambda p: p.active != vals['active']).with_context(active_test=False).orderpoint_ids.write({
+            self.filtered(lambda p: p.active != vals['active']).sudo().with_context(active_test=False).orderpoint_ids.write({
                 'active': vals['active']
             })
         return super().write(vals)
@@ -720,7 +726,16 @@ class ProductProduct(models.Model):
 
     def _get_dates_info(self, date, location, route_ids=False):
         rules = self._get_rules_from_location(location, route_ids=route_ids)
-        delays, _ = rules._get_lead_days(self, bypass_delay_description=True)
+        values = {}
+        supplier_id = self.env.context.get('orderpoint_supplier_id')
+        qty_to_order = self.env.context.get('orderpoint_qty_to_order')
+        if supplier_id:
+            values['supplierinfo'] = self.env['product.supplierinfo'].browse(supplier_id)
+        elif qty_to_order and self:
+            supplierinfo = self._select_seller(quantity=qty_to_order).get('supplierinfo')
+            if supplierinfo:
+                values['supplierinfo'] = supplierinfo
+        delays, _ = rules._get_lead_days(self, bypass_delay_description=True, **values)
         return {
             'date_planned': date,
             'date_order': date - relativedelta(days=delays['purchase_delay']),
@@ -905,15 +920,20 @@ class ProductTemplate(models.Model):
             else:
                 template.lot_sequence_id = self.env.ref('stock.sequence_production_lots', raise_if_not_found=False)
 
+    @api.depends_context('complete_next_serial')
     @api.depends('lot_sequence_id.number_next_actual')
     def _compute_next_serial(self):
         for template in self:
-            if template.lot_sequence_id:
-                template.next_serial = '{:0{}d}{}'.format(
-                    template.lot_sequence_id.number_next_actual,
-                    template.lot_sequence_id.padding,
-                    template.lot_sequence_id.suffix or ""
-                )
+            sequence = template.lot_sequence_id
+            if sequence:
+                if self.env.context.get('complete_next_serial'):
+                    template.next_serial = sequence.get_next_char(sequence.number_next_actual)
+                else:
+                    template.next_serial = '{:0{}d}{}'.format(
+                        sequence.number_next_actual,
+                        sequence.padding,
+                        sequence.suffix or ""
+                    )
             else:
                 template.next_serial = '0000001'
 
@@ -927,7 +947,7 @@ class ProductTemplate(models.Model):
     def _compute_has_available_route_ids(self):
         self.has_available_route_ids = self.env['stock.route'].search_count([('product_selectable', '=', True)])
 
-    @api.depends('product_variant_count', 'tracking')
+    @api.depends('product_variant_count', 'tracking', 'store_by')
     def _compute_show_qty_update_button(self):
         for product in self:
             product.show_qty_update_button = (
@@ -1198,6 +1218,7 @@ class ProductTemplate(models.Model):
         return (
             any(self.env.user.has_group(g) for g in advanced_option_groups)
             or bool(self.tracking)
+            or self.store_by in ['lot', 'serial']
         )
 
     # Be aware that the exact same function exists in product.product
@@ -1265,7 +1286,11 @@ class ProductTemplate(models.Model):
 
     def action_product_tmpl_forecast_report(self):
         self.ensure_one()
-        if not self.env.user._get_default_warehouse_id():
+        warehouse = self.env.user._get_default_warehouse_id()
+        if not warehouse:
+            # If more than one company is selected, we also display their warehouse so check these as well.
+            warehouse = self.env['stock.warehouse'].search([('company_id', 'in', self.env.context.get('allowed_company_ids', []))], limit=1)
+        if not warehouse:
             self.env['stock.warehouse']._warehouse_redirect_warning()
         action = self.env["ir.actions.actions"]._for_xml_id('stock.stock_forecasted_product_template_action')
         return action

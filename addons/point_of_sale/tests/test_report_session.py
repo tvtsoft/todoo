@@ -486,6 +486,62 @@ class TestReportSession(TestPoSCommon):
             "A fully refunded discounted line must net its discount to zero",
         )
 
+    def test_session_report_refund_amounts_sign(self):
+        """Refund amounts must all have the same sign, positive in the refund sections."""
+        tax = self.env['account.tax'].create({'name': 'Tax 25', 'amount': 25})
+        taxed_product = self.create_product('Taxed Product', self.categ_basic, 100, tax_ids=tax.ids)
+        untaxed_product = self.create_product('Untaxed Product', self.categ_basic, 50)
+        self.config.open_ui()
+        session = self.config.current_session_id
+
+        order = self.env['pos.order'].create({
+            'company_id': self.env.company.id,
+            'session_id': session.id,
+            'partner_id': self.partner_a.id,
+            'lines': [(0, 0, {
+                'name': "OL/0001",
+                'product_id': taxed_product.id,
+                'price_unit': 100,
+                'qty': 1,
+                'tax_ids': [(6, 0, tax.ids)],
+                'price_subtotal': 100,
+                'price_subtotal_incl': 125,
+            }), (0, 0, {
+                'name': "OL/0002",
+                'product_id': untaxed_product.id,
+                'price_unit': 50,
+                'qty': 1,
+                'tax_ids': [],
+                'price_subtotal': 50,
+                'price_subtotal_incl': 50,
+            })],
+            'amount_paid': 175.0,
+            'amount_total': 175.0,
+            'amount_tax': 25.0,
+            'amount_return': 0.0,
+            'to_invoice': False,
+        })
+        self.make_payment(order, self.bank_pm1, 175.0)
+
+        order.refund()
+        refund = session.order_ids.filtered(lambda o: o.state == 'draft')
+        self.make_payment(refund, self.bank_pm1, -175.0)
+
+        session.close_session_from_ui()
+        report = self.env['report.point_of_sale.report_saledetails'].get_sale_details(session_ids=session.ids)
+
+        def get_amounts(products):
+            return {
+                product['product_name']: (product['base_amount'], product['total_paid'])
+                for category in products
+                for product in category['products']
+            }
+        # `total_paid` depends on the localization (tax included in l10n_be_pos_blackbox)
+        sold_amounts = get_amounts(report['products'])
+        self.assertEqual({name: amounts[0] for name, amounts in sold_amounts.items()}, {'Taxed Product': 100.0, 'Untaxed Product': 50.0})
+        self.assertEqual(get_amounts(report['refund_products']), sold_amounts)
+        self.assertEqual(report['refund_info']['total'], 150.0)
+
     def test_report_header_reflects_actual_order_sessions(self):
         """A date-range report whose orders span multiple sessions (e.g. one
         closed and one still open) must show state='multiple' rather than
@@ -608,3 +664,165 @@ class TestReportSession(TestPoSCommon):
             report['cash_rounding_total'], 10.40 - 10.42, places=2,
             msg="Cash rounding total should equal sum of (amount_paid - amount_total) across orders"
         )
+
+    def test_report_bank_difference_per_payment_method(self):
+        """Each bank payment method must only show its own closing difference."""
+        product = self.create_product('Product A', self.categ_basic, 100)
+
+        def create_paid_order(session, payments):
+            order = self.env['pos.order'].create({
+                'company_id': self.env.company.id,
+                'session_id': session.id,
+                'partner_id': self.partner_a.id,
+                'lines': [Command.create({
+                    'name': "OL/0001",
+                    'product_id': product.id,
+                    'price_unit': 100,
+                    'qty': 1,
+                    'tax_ids': [],
+                    'price_subtotal': 100,
+                    'price_subtotal_incl': 100,
+                })],
+                'pricelist_id': self.config.pricelist_id.id,
+                'amount_paid': 100.0,
+                'amount_total': 100.0,
+                'amount_tax': 0.0,
+                'amount_return': 0.0,
+                'to_invoice': False,
+            })
+            for pm, amount in payments:
+                self.make_payment(order, pm, amount)
+
+        def get_differences(session):
+            report = self.env['report.point_of_sale.report_saledetails'].get_sale_details(session_ids=[session.id])
+            return {
+                p['id']: p.get('money_difference', 0)
+                for p in report['payments']
+                if p.get('id') in (self.bank_pm1.id, self.bank_split_pm1.id)
+            }
+
+        # Both bank payment methods have a closing difference
+        self.config.open_ui()
+        session = self.config.current_session_id
+        create_paid_order(session, [(self.bank_pm1, 60), (self.bank_split_pm1, 40)])
+        session.close_session_from_ui(payment_method_closing={self.bank_pm1.id: 40, self.bank_split_pm1.id: 30})
+        self.assertEqual(len(session.correction_move_ids), 2)
+        self.assertEqual(get_differences(session), {self.bank_pm1.id: -20, self.bank_split_pm1.id: -10})
+
+        # Only one bank payment method has a closing difference
+        self.config.open_ui()
+        session = self.config.current_session_id
+        create_paid_order(session, [(self.bank_pm1, 60), (self.bank_split_pm1, 40)])
+        session.close_session_from_ui(payment_method_closing={self.bank_pm1.id: 40, self.bank_split_pm1.id: 40})
+        self.assertEqual(len(session.correction_move_ids), 1)
+        self.assertEqual(get_differences(session), {self.bank_pm1.id: -20, self.bank_split_pm1.id: 0})
+
+        # The session is closed in another language than the report
+        self.env['res.lang']._activate_lang('fr_FR')
+        self.bank_pm1.update_field_translations('name', {'fr_FR': 'Banque'})
+        self.bank_split_pm1.update_field_translations('name', {'fr_FR': 'Banque fractionnée'})
+        self.config.open_ui()
+        session = self.config.current_session_id
+        create_paid_order(session, [(self.bank_pm1, 60), (self.bank_split_pm1, 40)])
+        session.with_context(lang='fr_FR').close_session_from_ui(
+            payment_method_closing={self.bank_pm1.id: 40, self.bank_split_pm1.id: 30})
+        self.assertEqual(set(session.correction_move_ids.line_ids.mapped('name')), {'Banque', 'Banque fractionnée'})
+        self.assertEqual(get_differences(session), {self.bank_pm1.id: -20, self.bank_split_pm1.id: -10})
+
+    def test_report_cash_in_out_expected_balance(self):
+        """Cash in and cash out movements must be included in expected cash balance."""
+        product = self.create_product('Product A', self.categ_basic, 260)
+        self.config.open_ui()
+        session = self.config.current_session_id
+        session.set_opening_control(0, None)
+
+        order = self.env['pos.order'].create({
+            'company_id': self.env.company.id,
+            'session_id': session.id,
+            'partner_id': self.partner_a.id,
+            'lines': [Command.create({
+                'name': "OL/0001",
+                'product_id': product.id,
+                'price_unit': 260,
+                'discount': 0,
+                'qty': 1,
+                'tax_ids': [],
+                'price_subtotal': 260,
+                'price_subtotal_incl': 260,
+            })],
+            'pricelist_id': self.config.pricelist_id.id,
+            'amount_paid': 260.0,
+            'amount_total': 260.0,
+            'amount_tax': 0.0,
+            'amount_return': 0.0,
+            'to_invoice': False,
+        })
+        self.make_payment(order, self.cash_pm1, 260.0)
+
+        session.try_cash_in_out('in', 500.0, 'deposit', self.env.user.partner_id.id)
+        session.try_cash_in_out('out', 700.0, 'withdraw', self.env.user.partner_id.id)
+
+        session.close_session_from_ui(payment_method_closing={self.cash_pm1.id: 60.0})
+
+        report = self.env['report.point_of_sale.report_saledetails'].get_sale_details(session_ids=[session.id])
+        cash_payment = next(p for p in report['payments'] if p.get('cash'))
+        self.assertEqual(cash_payment['money_difference'], 0.0)
+
+    def test_report_cash_in_out_expected_balance_without_cash_payment(self):
+        """Cash in and cash out must be included in expected cash balance when no order is paid in cash."""
+        product = self.create_product('Product A', self.categ_basic, 260)
+        self.config.open_ui()
+        session = self.config.current_session_id
+        session.set_opening_control(0, None)
+        order = self.env['pos.order'].create({
+            'company_id': self.env.company.id,
+            'session_id': session.id,
+            'partner_id': self.partner_a.id,
+            'lines': [Command.create({
+                'name': "OL/0001",
+                'product_id': product.id,
+                'price_unit': 260,
+                'discount': 0,
+                'qty': 1,
+                'tax_ids': [],
+                'price_subtotal': 260,
+                'price_subtotal_incl': 260,
+            })],
+            'pricelist_id': self.config.pricelist_id.id,
+            'amount_paid': 260.0,
+            'amount_total': 260.0,
+            'amount_tax': 0.0,
+            'amount_return': 0.0,
+            'to_invoice': False,
+        })
+        self.make_payment(order, self.bank_pm1, 260.0)
+        session.try_cash_in_out('in', 500.0, 'deposit', self.env.user.partner_id.id)
+        session.try_cash_in_out('out', 200.0, 'withdraw', self.env.user.partner_id.id)
+        session.close_session_from_ui(payment_method_closing={self.cash_pm1.id: 300.0, self.bank_pm1.id: 260.0})
+        report = self.env['report.point_of_sale.report_saledetails'].get_sale_details(session_ids=[session.id])
+        cash_payment = next(p for p in report['payments'] if p['name'] == f'Cash {session.name}')
+        self.assertEqual(cash_payment['final_count'], 300.0)
+        self.assertEqual(cash_payment['money_difference'], 0.0)
+
+    def test_report_expected_cash_with_cash_moves(self):
+        product = self.create_product('Product A', self.categ_basic, 100)
+        session = self.open_new_session(30)
+        self._create_orders([{'pos_order_lines_ui_args': [(product, 1)]}])
+        session.try_cash_in_out('in', 50, 'Float', False)
+        session.close_session_from_ui({self.cash_pm1.id: 250})
+
+        report = self.env['report.point_of_sale.report_saledetails'].get_sale_details(session_ids=[session.id])
+        cash = next(p for p in report['payments'] if p.get('id') == self.cash_pm1.id)
+        self.assertEqual((cash['final_count'], cash['money_difference']), (180, 70))
+
+    def test_closing_note_in_chatter_and_report(self):
+        self.config.open_ui()
+        session = self.config.current_session_id
+        session.with_context(closing_notes="Closing early today").close_session_from_ui()
+
+        self.assertTrue(
+            session.message_ids.filtered(lambda m: "Closing early today" in m.body),
+            "The closing note should be posted in the session chatter",
+        )
+        report = self.env['report.point_of_sale.report_saledetails'].get_sale_details(session_ids=[session.id])
+        self.assertEqual(report['closing_note'], "Closing early today")

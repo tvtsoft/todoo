@@ -37,7 +37,7 @@ MONTH_SELECTION = [
 PEPPOL_DEFAULT_COUNTRIES = [
     'AT', 'BE', 'CH', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI',
     'FR', 'IE', 'IS', 'LT', 'LU', 'LV', 'MT', 'NL', 'NO', 'SE',
-    'SI',
+    'SI', 'SK',
 ]
 
 # List of countries where Peppol footnote will be added when sending by mail.
@@ -48,11 +48,11 @@ PEPPOL_MAILING_COUNTRIES = [
 # List of countries where Peppol is accessible.
 PEPPOL_LIST = PEPPOL_DEFAULT_COUNTRIES + [
     'AD', 'AL', 'AX', 'BA', 'BG', 'BL', 'GB', 'GF', 'GP', 'GR', 'HR', 'HU', 'IT', 'LI',
-    'MC', 'ME', 'MF', 'MK', 'MQ', 'NC', 'PF', 'PL', 'PM', 'PT', 'RE', 'RO', 'RS', 'SK',
-    'SM', 'TF', 'TR', 'VA', 'WF', 'YT'
+    'MC', 'ME', 'MF', 'MK', 'MQ', 'NC', 'PF', 'PL', 'PM', 'PT', 'RE', 'RO', 'RS', 'SM',
+    'TF', 'TR', 'VA', 'WF', 'YT'
 ]
 
-STORNO_MANDATORY_COUNTRIES = {'BA', 'CN', 'CZ', 'HR', 'PL', 'RO', 'RS', 'RU', 'SI', 'SK', 'UA'}
+STORNO_MANDATORY_COUNTRIES = {'BA', 'CN', 'CZ', 'HR', 'ME', 'PL', 'RO', 'RS', 'RU', 'SI', 'SK', 'UA'}
 STORNO_OPTIONAL_COUNTRIES = {'AT', 'CH', 'DE', 'IT', 'MK'}
 
 INTEGRITY_HASH_BATCH_SIZE = 1000
@@ -214,6 +214,7 @@ class ResCompany(models.Model):
         compute='_compute_account_tax_fiscal_country',
         store=True,
         readonly=False,
+        recursive=True,
         help="The country to use the tax reports from for this company")
     account_fiscal_country_group_codes = fields.Json(compute="_compute_account_fiscal_country_group_codes")
 
@@ -396,6 +397,7 @@ class ResCompany(models.Model):
         use batch_payment_sequence_id to get it (eventually create it first): e.g BATCH/2024/00001
         '''
         self.ensure_one()
+        self.sudo()._create_batch_payment_sequence()
         return self.sudo().batch_payment_sequence_id.next_by_id()
 
     def _get_company_root_delegated_field_names(self):
@@ -452,6 +454,14 @@ class ResCompany(models.Model):
                 company.account_fiscal_country_id.country_group_codes if company.account_fiscal_country_id else ['']
             )
 
+    @api.constrains('account_sale_tax_id', 'account_purchase_tax_id')
+    def _check_default_taxes_type(self):
+        for company in self:
+            if company.account_sale_tax_id and company.account_sale_tax_id.type_tax_use != 'sale':
+                raise ValidationError(_("Default Sale Tax must be a tax with 'Sales' type."))
+            if company.account_purchase_tax_id and company.account_purchase_tax_id.type_tax_use != 'purchase':
+                raise ValidationError(_("Default Purchase Tax must be a tax with 'Purchases' type."))
+
     @api.depends('fiscal_position_ids.foreign_vat')
     def _compute_multi_vat_foreign_country(self):
         company_to_foreign_vat_country = {
@@ -468,10 +478,12 @@ class ResCompany(models.Model):
         for company in self:
             company.multi_vat_foreign_country_ids = self.env['res.country'].browse(company_to_foreign_vat_country.get(company.id))
 
-    @api.depends('country_id')
+    @api.depends('country_id', 'parent_id.account_fiscal_country_id')
     def _compute_account_tax_fiscal_country(self):
         for record in self:
-            if not record.account_fiscal_country_id:
+            if record.parent_id:
+                record.account_fiscal_country_id = record.parent_id.account_fiscal_country_id
+            elif not record.account_fiscal_country_id:
                 record.account_fiscal_country_id = record.country_id
 
     @api.depends('account_fiscal_country_id')
@@ -889,6 +901,7 @@ class ResCompany(models.Model):
 
         if vals.get('fiscalyear_last_day') or vals.get('fiscalyear_last_month'):
             self.env.cr.cache.pop('cached_fiscalyears_by_company', None)
+            self.env.cr.cache.pop('res_currency_to_company_rates', None)
 
         # Reflect the change on accounts
         for company in self:
@@ -1127,10 +1140,10 @@ class ResCompany(models.Model):
                 if template_code != 'generic_coa':
                     @self.env.cr.precommit.add
                     def try_loading(template_code=template_code, company=company):
-                        env['account.chart.template'].try_loading(
-                            template_code,
-                            env['res.company'].browse(company.id),
-                        )
+                        company = env['res.company'].browse(company.id)
+                        # A chart template may have been loaded since, e.g. when the country was set by `_load`
+                        if not company.chart_template:
+                            env['account.chart.template'].try_loading(template_code, company)
         return res
 
     def _existing_accounting(self) -> bool:
@@ -1429,17 +1442,26 @@ class ResCompany(models.Model):
 
     def get_inventory_accounting_value(self, at_date=None):
         self.ensure_one()
-        accounts_by_product = self._get_accounts_by_product(at_date)
-        stock_valuation_accounts_ids = {accounts['valuation'].id for accounts in accounts_by_product.values() if accounts['valuation']}
-        stock_valuation_accounts = self.env['account.account'].browse(stock_valuation_accounts_ids)
+        categ_accounts = self.env['product.category'].with_company(self).search_fetch(
+            domain=[('property_stock_valuation_account_id', '!=', False)],
+            field_names=['property_stock_valuation_account_id'],
+        ).property_stock_valuation_account_id
+        stock_valuation_accounts = self.account_stock_valuation_id | categ_accounts
+        if not stock_valuation_accounts:
+            return {}
         domain = Domain([
             ('account_id', 'in', stock_valuation_accounts.ids),
             ('company_id', '=', self.id),
             ('parent_state', '=', 'posted'),
         ])
         if at_date:
-            domain = domain & Domain([('date', '<=', at_date)])
-        return dict(self.env['account.move.line']._read_group(domain, ['account_id'], ['balance:sum']))
+            domain &= Domain([('date', '<=', at_date)])
+        return dict(self.env['account.move.line']._read_group(
+            domain,
+            ['account_id'],
+            ['balance:sum'],
+            having=[('balance:sum', '!=', 0.0)],
+        ))
 
     def _action_close_stock_valuation(self, at_date=None):
         aml_vals_list = self._get_closing_move_extra_aml_vals(at_date)

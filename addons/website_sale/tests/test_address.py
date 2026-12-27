@@ -6,9 +6,10 @@ from unittest.mock import patch
 from werkzeug.exceptions import Forbidden
 
 from odoo.fields import Command
-from odoo.tests import tagged
+from odoo.tests import HttpCase, tagged
 
 from odoo.addons.website_sale.controllers.main import WebsiteSale
+from odoo.addons.website_sale.models.website import CART_SESSION_CACHE_KEY
 from odoo.addons.website_sale.tests.common import MockRequest, WebsiteSaleCommon
 
 
@@ -177,6 +178,22 @@ class TestCheckoutAddress(WebsiteSaleCommon):
                 self.website.company_id,
                 "Public user edited billing (the partner itself) shouldn't modify its company.",
             )
+
+    def test_public_user_new_address_does_not_notify_salesperson(self):
+        """The website salesperson is set on the new partner without being notified."""
+        self.website.salesperson_id = self.user_internal
+        so = self._create_so(partner_id=self.public_partner.id)
+
+        with self.mock_request(sale_order_id=so.id) as req:
+            req.httprequest.method = "POST"
+            self.WebsiteSaleController.shop_address_submit(**self.default_address_values)
+
+        self.assertEqual(so.partner_id.user_id, self.user_internal)
+        self.assertFalse(self.env["mail.message"].search([
+            ("model", "=", "res.partner"),
+            ("res_id", "=", so.partner_id.id),
+            ("message_type", "=", "user_notification"),
+        ]))
 
     def test_03_carrier_rate_on_shipping_address_change(self):
         """Test that when a shipping address is changed the price of delivery is recalculated
@@ -860,3 +877,33 @@ class TestCheckoutAddress(WebsiteSaleCommon):
             de_fp.country_id,
             "The fiscal position should be based on the shipping address",
         )
+
+    def test_shop_address_without_params_edits_cart_customer(self):
+        so = self._create_so()
+        website = self.website.with_user(self.public_user).with_context({})
+        with MockRequest(website.env, website=website, sale_order_id=so.id) as req:
+            rendering_values = {}
+            req.render = lambda template, values: rendering_values.update(values) or ""
+            self.WebsiteSaleController.shop_address()
+        self.assertEqual(rendering_values["partner_id"], self.partner.id)
+        self.assertEqual(rendering_values["address_type"], "billing")
+
+
+@tagged('post_install', '-at_install')
+class TestCheckoutAddressCountryInfo(WebsiteSaleCommon, HttpCase):
+
+    def test_country_info_cart_without_address(self):
+        self.env['ir.config_parameter'].sudo().set_bool(
+            'website_sale.require_billing_details_for_services', False
+        )
+        cart = self._create_so(
+            partner_id=self.public_partner.id,
+            order_line=[Command.create({'product_id': self.service_product.id})],
+        )
+        self.assertFalse(cart._needs_customer_address())
+
+        self.authenticate(None, None, session_extra={CART_SESSION_CACHE_KEY: cart.id})
+        res = self.make_jsonrpc_request(
+            f'/my/address/country_info/{self.country_us.id}', {'address_type': 'billing'}
+        )
+        self.assertNotIn('street', res['required_fields'])

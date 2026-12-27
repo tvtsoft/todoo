@@ -77,7 +77,7 @@ class AccountJournal(models.Model):
                                    else ('asset_receivable', 'asset_cash', 'asset_current', 'asset_non_current',
                                          'asset_prepayments', 'asset_fixed', 'liability_payable',
                                          'liability_credit_card', 'liability_current', 'liability_non_current',
-                                         'equity', 'equity_unaffected', 'income', 'income_other', 'expense',
+                                         'equity', 'equity_unaffected', 'equity_retained', 'income', 'income_other', 'expense',
                                          'expense_depreciation', 'expense_direct_cost', 'off_balance'))
         ]"""
 
@@ -525,7 +525,7 @@ class AccountJournal(models.Model):
         move_date = self.env.context.get('move_date') or fields.Date.context_today(self)
         has_tax = self.env.context.get('has_tax') or False
         for journal in self:
-            temp_move = self.env['account.move'].new({'journal_id': journal.id})
+            temp_move = self.env['account.move'].new({'journal_id': journal.id, 'move_type': 'entry'})
             journal.accounting_date = temp_move._get_accounting_date(move_date, has_tax)
 
     @api.depends('type')
@@ -1165,6 +1165,7 @@ class AccountJournal(models.Model):
             .with_context(
                 default_journal_id=self.id,
                 skip_is_manually_modified=True,
+                einvoice_notification_author_id=self.env.user.partner_id.id,
             ) \
             ._create_records_from_attachments(attachments)
 
@@ -1320,6 +1321,13 @@ class AccountJournal(models.Model):
         invoice.ensure_one()
 
         recipients = set(email_normalize_all(self.incoming_einvoice_notification_email or ''))
+        if not recipients:
+            return
+
+        author = self.env['res.partner'].browse(self.env.context.get('einvoice_notification_author_id'))
+        partners = author | invoice.invoice_user_id.partner_id
+        recipients -= {email for partner in partners for email in email_normalize_all(partner.email or '')}
+
         if not recipients:
             return
 

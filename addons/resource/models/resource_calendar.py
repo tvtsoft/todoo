@@ -84,7 +84,7 @@ class ResourceCalendar(models.Model):
     is_fulltime = fields.Boolean(compute='_compute_is_fulltime', string="Is Full Time")
     work_resources_count = fields.Integer("Work Resources count", compute='_compute_work_resources_count')
     work_time_rate = fields.Float(string='Work Time Rate', compute='_compute_work_time_rate', store=True,
-        help='Work time rate versus full time working schedule, should be between 0 and 100 %.')
+        help='Work time rate versus the full time working schedule: above 100 % when working more than the full time.')
     calendar_type = fields.Selection([
         ('fixed', 'Fixed'),
         ('variable', 'Variable'),
@@ -115,6 +115,11 @@ class ResourceCalendar(models.Model):
         flexible resource is considered working during the whole requested period. """
         self.ensure_one()
         return self._is_flexible() and not self.hours_per_week and not self.hours_per_day
+
+    def _is_duration_based(self):
+        """Return whether every attendance line of this calendar is duration-based."""
+        self.ensure_one()
+        return self.attendance_ids and all(self.attendance_ids.mapped('duration_based'))
 
     def _get_attendances_to_unlink(self, next_calendar_type=None):
         """ Return the attendances that do not fit the calendar's ``calendar_type`` (or
@@ -191,13 +196,14 @@ class ResourceCalendar(models.Model):
     # Compute Methods
     # --------------------------------------------------
 
-    @api.depends('reference_calendar_id', 'reference_calendar_id.hours_per_week', 'hours_per_week', 'company_id.resource_calendar_id.hours_per_week')
+    @api.depends('reference_calendar_id.hours_per_week', 'hours_per_week', 'company_id.resource_calendar_id.hours_per_week')
     def _compute_full_time_required_hours(self):
         for calendar in self:
-            if calendar.reference_calendar_id:
-                calendar.full_time_required_hours = calendar.reference_calendar_id.hours_per_week
-            elif calendar.company_id.resource_calendar_id:
-                calendar.full_time_required_hours = calendar.company_id.resource_calendar_id.hours_per_week
+            # A calendar without reference nor company, or the default calendar of its company, is its own
+            # full time. In a form, the calendar is a new record: compare the reference with its origin.
+            ref_calendar = calendar.reference_calendar_id or calendar.company_id.resource_calendar_id
+            if ref_calendar and ref_calendar != calendar._origin:
+                calendar.full_time_required_hours = ref_calendar.hours_per_week
             else:
                 calendar.full_time_required_hours = calendar.hours_per_week
 
@@ -263,7 +269,7 @@ class ResourceCalendar(models.Model):
     @api.depends('hours_per_week', 'full_time_required_hours')
     def _compute_is_fulltime(self):
         for calendar in self:
-            calendar.is_fulltime = float_compare(calendar.full_time_required_hours, calendar.hours_per_week, 3) == 0
+            calendar.is_fulltime = float_compare(calendar.hours_per_week, calendar.full_time_required_hours, 3) >= 0
 
     @api.depends('hours_per_week', 'full_time_required_hours')
     def _compute_work_time_rate(self):
@@ -456,7 +462,7 @@ class ResourceCalendar(models.Model):
                     end_date = end_datetime_adjusted
 
                     full_time_required_hours = hours_per_week
-                    max_hours_per_day = hours_per_day
+                    max_hours_per_day = hours_per_day or hours_per_week / 7
 
                     intervals = []
                     current_start_day = start_date
@@ -598,8 +604,11 @@ class ResourceCalendar(models.Model):
             leave_date_to = leave.date_to
             for tz, resources in resources_per_tz.items():
                 for resource in chain(resources, (self.env['resource.resource'],) if self else ()):
-                    if leave_resource.id not in [False, resource.id] or (not leave_resource and resource and resource.company_id != leave_company):
+                    if leave_resource.id not in [False, resource.id]:
                         continue
+                    if not leave_resource and resource:
+                        if resource.company_id and leave_company and resource.company_id != leave_company:
+                            continue
                     if (tz, start_dt) in tz_dates:
                         start = tz_dates[tz, start_dt]
                     else:
@@ -858,7 +867,7 @@ class ResourceCalendar(models.Model):
         domain = [('count_as', '=', 'absence')]
         if company_id:
             domain += [('company_id', 'in', (company_id.id, False))]
-        if resource and resource._is_flexible():
+        if resource and (self or resource.calendar_id)._is_flexible():
             leave_intervals = self._leave_intervals_batch(start_dt, end_dt, domain=domain, resources_per_tz=resource._get_resources_per_tz())[resource.id]
             works = set()
             for start_int, end_int, _ in leave_intervals:

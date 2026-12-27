@@ -635,10 +635,11 @@ class TestPosAccounting(AccountTestInvoicingCommon):
                 self.assertEqual(rounding_lines.debit, abs(rounded))
                 self.assertEqual(rounding_lines.credit, 0)
 
-        def create_order_and_check(amount, qty=1, pm=self.cash_pm):
+        def create_order_and_check(amount, qty=1, pm=self.cash_pm, extra_data={}):
             order = self.create_pos_order(
                 payment_method=[[pm, {'amount': amount}]],
                 products=[[self.product_a, {'qty': qty}]],
+                extra_data=extra_data
             )
             rounded = rounding_method.round(order.amount_total)
             self.assertEqual(order.amount_paid, rounded)
@@ -671,6 +672,20 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         difference += create_order_and_check(0.05, 2, self.bank_pm)     # Rounding -0.01 (total is 0.06)
         difference += create_order_and_check(0.10, 3, self.bank_pm)     # Rounding +0.01 (total is 0.09)
         check_difference(session, difference)                           # Difference 0.00
+
+        # Round pay_later payment method as well
+        self.product_a.list_price = 0.03
+        session = self.open_pos_session()
+        difference = 0
+        difference += create_order_and_check(0.05, 2, self.customer_pm, extra_data={'partner_id': self.partner_1.id})     # Rounding -0.01 (total is 0.06)
+        difference += create_order_and_check(0.10, 3, self.customer_pm, extra_data={'partner_id': self.partner_1.id})     # Rounding +0.01 (total is 0.09)
+        check_difference(session, difference)                           # Difference 0.00
+
+        # check for receipt too
+        order_prices = session.order_ids[0].order_receipt_generate_data()['extra_data']['prices']
+        self.assertEqual(order_prices['rounding_amount'], "$ -\ufeff0.01")
+        self.assertEqual(order_prices['total_amount'], "$ 0.05")
+        self.assertEqual(order_prices['subtotal_amount'], "$ 0.06")
 
         # Try to round with mixed payment methods, both should be taken
         # into account for the rounding
@@ -866,6 +881,46 @@ class TestPosAccounting(AccountTestInvoicingCommon):
 
         self.assertEqual(refund.state, 'done')
         self.assertEqual(session.state, 'closed')
+
+    def test_qty_available_updated_at_closing_without_stock(self):
+        if not self.env['pos.order']._should_update_quantity_on_product():
+            self.skipTest("The quantity is handled by the stock module")
+        self.open_pos_session()
+        order = self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 21.2}]],
+            products=[[self.product_6, {'qty': 2}]],
+            extra_data={'partner_id': self.partner_1.id},
+        )
+        refund = self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': -10.6}]],
+            products=[[self.product_6, {'qty': -1}]],
+            extra_data={'partner_id': self.partner_1.id, 'is_refund': True, 'refunded_order_id': order.id},
+        )
+        self.assertEqual(self.product_6.qty_available, 100)
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+            extra_data={'partner_id': self.partner_1.id, 'to_invoice': True},
+        )
+        self.assertEqual(self.product_6.qty_available, 99)  # moved by its invoice
+
+        self.close_session()
+        self.assertEqual(self.product_6.qty_available, 98)
+
+        # Invoicing after closing must not move it a second time
+        order.action_pos_order_invoice()
+        refund.action_pos_order_invoice()
+        self.assertEqual(self.product_6.qty_available, 98)
+
+        # Closing entry with product lines must not move it a second time either
+        self.pos_config.use_closing_entry_by_product = True
+        self.open_pos_session()
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        self.close_session()
+        self.assertEqual(self.product_6.qty_available, 97)
 
     def test_pos_order_sale_and_refund_with_taxes_not_invoiced(self):
         """
@@ -1242,6 +1297,35 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         self.assertEqual(line_ids[1].display_type, 'product')
         self.assertEqual(line_ids[1].debit, 0)                          # Line should be at 0 since it's a zero amount order
         self.assertEqual(line_ids[1].credit, 0)                         # Line should be at 0 since it's a zero amount order
+
+    def test_close_session_with_only_fully_discounted_orders(self):
+        session = self.open_pos_session()
+        orders = self.env['pos.order']
+        for qty in (1, -1):
+            order = self.create_pos_order(products=[[self.product_6, {'discount': 100, 'qty': qty}]])
+            order.with_context(generate_pdf=False)._process_saved_order(False)
+            self.assertEqual(order.state, 'paid')
+            self.assertEqual(order.amount_total, 0)
+            orders |= order
+
+        session.close_session_from_ui({self.cash_pm.id: 0})
+        self.assertEqual(session.state, 'closed')
+        self.assertEqual(orders.mapped('state'), ['done', 'done'])
+        self.assertFalse(session.move_ids)
+
+    def test_close_session_with_only_zero_total_order_paid_by_zero_payment(self):
+        session = self.open_pos_session()
+        order = self.create_pos_order(
+            payment_method=[[self.bank_pm, {'amount': 0}]],
+            products=[[self.product_6, {'qty': 1}], [self.product_6, {'qty': -1}]],
+        )
+        self.assertEqual(order.state, 'paid')
+        self.assertEqual(order.amount_total, 0)
+
+        session.close_session_from_ui({self.cash_pm.id: 0})
+        self.assertEqual(session.state, 'closed')
+        self.assertEqual(order.state, 'done')
+        self.assertFalse(session.move_ids)
 
     def test_various_orders(self):
         StatementLine = self.env['account.bank.statement.line']
@@ -1788,6 +1872,44 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         )
         self.close_session()
         self.assertEqual(order.config_id, self.pos_config)
+
+    def test_pos_branch_closing_with_parent_cash_journal(self):
+        branch = self.env['res.company'].create({
+            'name': 'Sub Company',
+            'parent_id': self.env.company.id,
+            'chart_template': self.env.company.chart_template,
+            'country_id': self.env.company.country_id.id,
+        })
+        self.env.cr.precommit.run()
+        parent_cash_journal = self.env['account.journal'].create({
+            'name': 'Parent Cash',
+            'type': 'cash',
+            'code': 'PCSH',
+        })
+        branch_env = self.env(context=dict(self.env.context, allowed_company_ids=branch.ids))
+        cash_pm = branch_env['pos.payment.method'].create({
+            'name': 'Cash',
+            'type': 'cash',
+            'journal_id': parent_cash_journal.id,
+        })
+        config = branch_env['pos.config'].create({
+            'name': 'Main - Sub Company',
+            'payment_method_ids': [Command.link(cash_pm.id)],
+        })
+
+        session = self.open_pos_session(opening=100, config=config)
+        self.assertEqual(session.bank_statement_id.sudo().company_id, self.env.company)
+        self.env.invalidate_all()
+        closing_data = session.get_closing_control_data()
+        self.assertEqual(closing_data['default_cash_details']['amount'], 100)
+        session.close_session_from_ui({cash_pm.id: 100})
+        self.assertEqual(session.state, 'closed')
+        config.open_ui()
+        self.env.invalidate_all()
+        data = config.current_session_id.load_data({'only_records': True})
+        self.assertEqual(data['pos.config'][0]['_last_opening_balance'], 100)
+        self.env.invalidate_all()
+        self.assertEqual(config.current_cash_register_balance, 100)
 
     def test_pos_order_rounding_two_payment_methods(self):
         """
@@ -2422,3 +2544,118 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         self.assertEqual(sum(move.line_ids.mapped('debit')), sum(move.line_ids.mapped('credit')))
         untaxed_line = move.line_ids.filtered(lambda line: line.display_type == 'product' and not line.tax_ids)
         self.assertEqual(untaxed_line.balance, 4.99)
+
+    def test_closing_default_pos_receivable_not_receivable_type(self):
+        """ Some charts (e.g. l10n_tn) set a cash account as default PoS receivable. The
+        closing invoice must still put its payment_term lines on a receivable account.
+        """
+        cash_account = self.cash_journal.default_account_id
+        self.assertEqual(cash_account.account_type, 'asset_cash')
+        self.main_company.account_default_pos_receivable_account_id = cash_account
+        self.pos_config.default_partner_id = self.pos_config._default_partner()
+
+        session = self.open_pos_session()
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        self.close_session()
+
+        move = session.sale_move_ids
+        self.assertEqual(move.state, 'posted')
+        self.assertEqual(move.payment_state, 'paid')
+        term_lines = move.line_ids.filtered(lambda line: line.display_type == 'payment_term')
+        self.assertEqual(term_lines.account_id, self.main_company.receivable_account_id)
+
+    def test_invoice_pos_order_without_customer(self):
+        """Test that invoicing a POS order without a customer raises a UserError."""
+        self.open_pos_session()
+        order = self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        self.close_session()
+
+        with self.assertRaisesRegex(UserError, "A customer is required on the order to create an invoice."):
+            order.action_pos_order_invoice()
+
+    def test_bank_payment_method_without_outstanding_account(self):
+        outstanding_receipts = self.env['account.chart.template'].ref('account_journal_payment_debit_account_id')
+        # Created without outstanding account, as from an import or by a user without accounting rights
+        new_bank_pm = self.env['pos.payment.method'].create({
+            'name': 'New Bank',
+            'type': 'bank',
+            'journal_id': self.bank_journal.id,
+        })
+        self.assertEqual(new_bank_pm.outstanding_account_id, outstanding_receipts)
+
+        # With accounting installed, account.payment does not fall back to a default outstanding account
+        self.startPatcher(patch.object(self.env.registry['account.move'], '_get_invoice_in_payment_state', return_value='in_payment'))
+        self.bank_pm.outstanding_account_id = False
+        method_lines = self.bank_journal.inbound_payment_method_line_ids | self.bank_journal.outbound_payment_method_line_ids
+        method_lines.payment_account_id = False
+        session = self.open_pos_session()
+        self.create_pos_order(
+            payment_method=[[self.bank_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+
+        # No payment without journal entry
+        with self.assertRaisesRegex(UserError, "The payment method Bank has no outstanding account"):
+            self.create_pos_order(
+                payment_method=[[self.bank_pm, {'amount': 10.6}]],
+                products=[[self.product_6, {}]],
+                extra_data={
+                    'partner_id': self.partner_1.id,
+                    'to_invoice': True,
+                },
+            )
+        with self.assertRaisesRegex(UserError, "The payment method Bank has no outstanding account"):
+            self.close_session()
+        self.assertFalse(self.env['account.payment'].search([('pos_session_id', '=', session.id)]))
+
+        # The missing account can be set while the session is open, but not changed afterwards
+        self.bank_pm.outstanding_account_id = outstanding_receipts
+        with self.assertRaisesRegex(UserError, "Please close and validate the following open PoS Sessions"):
+            self.bank_pm.outstanding_account_id = self.bank_outstanding_account
+        self.close_session()
+        payment = self.env['account.payment'].search([('pos_session_id', '=', session.id)])
+        self.assertEqual(payment.outstanding_account_id, outstanding_receipts)
+        self.assertTrue(payment.move_id)
+        self.assertEqual(session.sale_move_ids.amount_residual, 0.0)
+
+        # A copy in another company gets the default of that company
+        company_2_data = self.setup_other_company()
+        company_2_pm = new_bank_pm.copy({
+            'company_id': company_2_data['company'].id,
+            'journal_id': company_2_data['default_journal_bank'].id,
+        })
+        self.assertIn(company_2_data['company'], company_2_pm.outstanding_account_id.company_ids)
+
+    def test_invoice_payments_widget_two_payment_methods(self):
+        """
+        Tests that the number payments is correct after invoicing with multiple payments
+        """
+        self.open_pos_session()
+        order = self._create_invoiced_order([(self.cash_pm, 5), (self.bank_pm, 7.1)])
+
+        payments = order.account_move.invoice_payments_widget['content']
+        self.assertEqual(len(payments), 2)
+        self.assertEqual(sorted(p['amount'] for p in payments), [5, 7.1])
+
+    def test_closing_cash_amount_after_daily_closing(self):
+        session = self.open_pos_session()
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        self.env['pos.session']._launch_cron_generate_invoice_period([('id', '=', session.id)])
+        self.assertEqual(session.bank_statement_id.balance_end, 10.6)
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        cash_details = session.get_closing_control_data()['default_cash_details']
+        self.assertEqual(cash_details['amount'], 21.2)
+        session.close_session_from_ui({self.cash_pm.id: cash_details['amount']})
+        self.assertEqual(session.bank_statement_id.line_ids.mapped('amount'), [10.6, 10.6])

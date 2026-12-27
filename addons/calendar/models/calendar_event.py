@@ -940,7 +940,7 @@ class CalendarEvent(models.Model):
         events = super().create(other_vals)
 
         for vals in recurring_vals:
-            vals['follow_recurrence'] = True
+            vals.setdefault('follow_recurrence', True)
         recurring_events = super().create(recurring_vals)
         events += recurring_events
 
@@ -1006,6 +1006,9 @@ class CalendarEvent(models.Model):
         return events
 
     def write(self, vals):
+        if not self:
+            return super().write(vals)
+
         values = vals
         detached_events = self.env['calendar.event']
         recurrence_update_setting = values.pop('recurrence_update', None)
@@ -2187,7 +2190,11 @@ class CalendarEvent(models.Model):
                         seconds. Or a custom time pattern compatible with `babel` lib
             :return: a tuple with (formatted_datetime.date, formatted_datetime.time)
         """
-        return format_date(self.env, datetime, date_format=date_format), format_time(self.env, datetime, time_format=time_format)
+        return (
+            format_date(self.env, datetime, date_format=date_format),
+            # unlike format_date, format_time doesn't use the timezone of the context
+            format_time(self.env, datetime, tz=str(self.env.tz), time_format=time_format),
+        )
 
     # ------------------------------------------------------------
     # DISCUSS

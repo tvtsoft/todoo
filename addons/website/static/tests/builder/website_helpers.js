@@ -164,7 +164,6 @@ export async function setupWebsiteBuilder(
             iframe.contentDocument.body.innerHTML = bodyHTML;
             if (loadIframeBundles && loadAssetsFrontendJS) {
                 await waitFor("body[is-ready=true]", {
-                    timeout: 1000,
                     root: iframe.contentDocument,
                 });
             } else {
@@ -186,6 +185,7 @@ export async function setupWebsiteBuilder(
     patchDOMParser();
 
     onRpc("/website/get_translated_elements", () => getTranslatedElements());
+    onRpc("/website/get_allowed_root_attrs", () => ["style", "class", "target", "href"]);
 
     patchWithCleanup(WebsiteBuilderClientAction.prototype, {
         setIframeLoaded() {

@@ -42,8 +42,8 @@ class TestPerfSessionInfo(common.HttpCase):
         # - Only web: 41
         # - bus: 42
         # - mail: 67
-        # - All modules: 89
-        with self.assertQueryCount(89):
+        # - All modules: 91
+        with self.assertQueryCount(91):
             self.url_open(
                 "/web/session/get_session_info",
                 data=json.dumps({'jsonrpc': "2.0", 'method': "call", 'id': str(uuid4())}),
@@ -65,8 +65,8 @@ class TestPerfSessionInfo(common.HttpCase):
     def test_load_web_menus_perf(self):
         # cold orm/fields cache:
         # - Web only: 17
-        # - All modules 66
-        with self.assertQueryCount(66):
+        # - All modules 62
+        with self.assertQueryCount(62):
             self.env['ir.ui.menu'].load_web_menus(False)
 
         # cold fields cache:
@@ -81,8 +81,8 @@ class TestPerfSessionInfo(common.HttpCase):
     def test_load_menus_perf(self):
         # cold orm/fields cache:
         # - Web only: 17
-        # - All modules 66
-        with self.assertQueryCount(66):
+        # - All modules 62
+        with self.assertQueryCount(62):
             self.env['ir.ui.menu'].load_menus(False)
 
         # cold fields cache:

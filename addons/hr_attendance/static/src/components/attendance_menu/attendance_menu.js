@@ -1,4 +1,4 @@
-import { Component, onWillStart, proxy } from "@odoo/owl";
+import { Component, onWillStart, proxy, signal } from "@odoo/owl";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { Dropdown } from "@web/core/dropdown/dropdown";
 import { useDropdownState } from "@web/core/dropdown/dropdown_hooks";
@@ -12,6 +12,7 @@ import { _t } from "@web/core/l10n/translation";
 import { Record } from "@web/model/record";
 import { usePopover } from "@web/core/popover/popover_hook";
 import { useSubEnv } from "@web/owl2/utils";
+import { useReminder } from "@hr/components/reminder/reminder_hook";
 import { AttendanceInlineForm } from "@hr_attendance/components/attendance_inline_form/attendance_inline_form";
 import { AttendanceVideoStream } from "@hr_attendance/components/attendance_video_stream/attendance_video_stream";
 
@@ -61,13 +62,25 @@ export class ActivityMenu extends Component {
             activeAttendance: null,
             attendanceReviewExpanded: false,
             editingAttendanceId: null,
+            gettingPosition: false,
         });
 
         this.cameraCapture = null;
         this.attendanceRecord = null;
-        this.dropdown = useDropdownState();
+        this.dropdown = useDropdownState({ onOpen: () => this.reminder.close() });
+
+        this.reminderButtonRef = signal.ref();
+        this.reminder = useReminder({
+            target: this.reminderButtonRef,
+            isEligible: () => this.isReminderEligible(),
+            message: _t("Looks like you're working. Don't forget to check in."),
+            dropdown: this.dropdown,
+        });
 
         onWillStart(() => {
+            this.lazySession.getValue("attendance_based", (value) => {
+                this.attendanceBased = value;
+            });
             this.lazySession.getValue("attendance_check_in_ability", (hasAbility) => {
                 this.state.isDisplayed = hasAbility;
             });
@@ -86,6 +99,10 @@ export class ActivityMenu extends Component {
         });
     }
 
+    isReminderEligible() {
+        return this.state.isDisplayed && !this.state.checkedIn && this.attendanceBased;
+    }
+
     async searchReadEmployee() {
         const employee = await rpc("/hr_attendance/attendance_user_data");
         this._searchReadEmployeeFill(employee);
@@ -93,14 +110,20 @@ export class ActivityMenu extends Component {
 
     _searchReadEmployeeFill(employee) {
         this.state.employee = employee || null;
-        if (!employee?.id) {
+        if (!employee?.id && !employee?.name) {
             this.state.isDisplayed = false;
             this.state.attendances = [];
             this.state.activeAttendance = null;
             return;
         }
 
+        const wasCheckedIn = this.state.checkedIn;
         this.state.checkedIn = employee.attendance_state === "checked_in";
+        if (!wasCheckedIn && this.state.checkedIn) {
+            this.reminder.dismiss();
+        } else if (wasCheckedIn && !this.state.checkedIn) {
+            this.reminder.reset();
+        }
 
         const activeAttendanceId = this.state.activeAttendance?.id;
         this.state.attendances = [...(employee.today_attendance_ids || [])].sort(
@@ -379,7 +402,7 @@ export class ActivityMenu extends Component {
                 throw error;
             }
         } finally {
-            this._attendanceInProgress = false;
+            this.state.gettingPosition = false;
         }
     }
 
@@ -390,7 +413,7 @@ export class ActivityMenu extends Component {
             ),
             confirmLabel: _t("Proceed Anyway"),
             confirm: async () => await this.checking({ checkInImage }),
-            cancel: () => { this._attendanceInProgress = false; },
+            cancel: () => { this.state.gettingPosition = false; },
         });
     }
 
@@ -399,20 +422,20 @@ export class ActivityMenu extends Component {
     }
 
     async signInOut() {
-        if (this._attendanceInProgress) {
+        if (this.state.gettingPosition) {
             return;
         }
-        this._attendanceInProgress = true;
+        this.state.gettingPosition = true;
         const attendanceWasCheckedIn = this.state.checkedIn;
         if (this.attendanceRecord?.dirty) {
             if (!(await this.saveAttendanceRecord())) {
-                this._attendanceInProgress = false;
+                this.state.gettingPosition = false;
                 return;
             }
             if (attendanceWasCheckedIn && !this.state.checkedIn) {
                 this._stopInlineEdit();
                 this.dropdown.close();
-                this._attendanceInProgress = false;
+                this.state.gettingPosition = false;
                 return;
             }
         }

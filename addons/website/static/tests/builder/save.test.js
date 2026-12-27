@@ -1,11 +1,12 @@
 import { setSelection } from "@html_editor/../tests/_helpers/selection";
 import { insertText } from "@html_editor/../tests/_helpers/user_actions";
 import { describe, expect, test } from "@odoo/hoot";
-import { animationFrame, click, queryOne, waitFor } from "@odoo/hoot-dom";
+import { animationFrame, click, queryFirst, queryOne, waitFor } from "@odoo/hoot-dom";
 import {
     contains,
     defineActions,
     defineModels,
+    getService,
     models,
     onRpc,
     patchWithCleanup,
@@ -14,15 +15,18 @@ import {
 import { WebsiteBuilderClientAction } from "@website/client_actions/website_preview/website_builder_action";
 import {
     addActionOption,
+    addDropZoneSelector,
     addPlugin,
     defineWebsiteModels,
     setupWebsiteBuilder,
+    waitForSnippetDialog,
 } from "@website/../tests/builder/website_helpers";
 import {
     addBuilderOption,
     exampleContent,
     getDragHelper,
     getDragMoveHelper,
+    getSnippetStructure,
     modifyText,
     unfoldAllOptionsGroups,
     waitForEndOfOperation,
@@ -52,6 +56,19 @@ test("basic save", async () => {
     expect(":iframe #wrap").not.toHaveClass("o_dirty");
     expect(":iframe #wrap").not.toHaveClass("o_savable");
     expect(":iframe #wrap .title:contains('H1ello')").toHaveCount(1);
+});
+
+test("save removes the class and attribute set by the offline mode", async () => {
+    const resultSave = setupSaveAndReloadIframe();
+    const { getEditor, getEditableContent } = await setupWebsiteBuilder(exampleContent);
+    await modifyText(getEditor(), getEditableContent());
+    queryOne(":iframe .title").classList.add("o_disabled_offline");
+    queryOne(":iframe .title").setAttribute("disabled", "");
+
+    await contains(".o-snippets-top-actions button:contains(Save)").click();
+    expect(resultSave.length).toBe(1);
+    expect(resultSave[0]).not.toInclude("o_disabled_offline");
+    expect(resultSave[0]).not.toInclude("disabled");
 });
 
 test("nothing to save", async () => {
@@ -452,6 +469,66 @@ test("empty links with o_translate_inline are removed on save", async () => {
     await contains(".o-snippets-top-actions button:contains(Save)").click();
     await animationFrame();
     expect(":iframe a").toHaveCount(0);
+});
+
+test("dropped links with a role or a type are not translated inline", async () => {
+    addDropZoneSelector({ selector: "*", dropNear: "section" });
+    await setupWebsiteBuilder(`<section><p>Text</p></section>`, {
+        snippets: {
+            snippet_groups: [
+                '<div name="A" data-oe-snippet-id="123" data-o-snippet-group="a"><section data-snippet="s_snippet_group"></section></div>',
+            ],
+            snippet_structure: [
+                getSnippetStructure({
+                    name: "Test",
+                    groupName: "a",
+                    content: `<section class="s_test" data-snippet="s_test" data-name="Test"><a class="nav-link" href="#tab" role="tab">Tab</a><a class="btn" href="#" type="button">Button</a><a href="/contactus">Link</a></section>`,
+                }),
+            ],
+        },
+    });
+    await click(
+        queryFirst(
+            ".o-snippets-menu #snippet_groups .o_snippet_thumbnail .o_snippet_thumbnail_area"
+        )
+    );
+    await waitForSnippetDialog();
+    await contains(
+        ".o_add_snippet_dialog .o_add_snippet_iframe:iframe .o_snippet_preview_wrap"
+    ).click();
+    await waitForEndOfOperation();
+    expect(":iframe .s_test a[role=tab]").not.toHaveClass("o_translate_inline");
+    expect(":iframe .s_test a[type=button]").not.toHaveClass("o_translate_inline");
+    expect(":iframe .s_test a[href='/contactus']").toHaveClass("o_translate_inline");
+});
+
+test("Embed Code comments are kept in its template", async () => {
+    const resultSave = setupSaveAndReloadIframe();
+    await setupWebsiteBuilder(`
+        <section class="s_embed_code" data-snippet="s_embed_code" data-name="Embed Code">
+            <template class="s_embed_code_saved"><!--saved--><div>x</div></template>
+            <div class="s_embed_code_embedded container o_not_editable"><div>x</div></div>
+        </section>
+    `);
+    patchWithCleanup(getService("dialog"), {
+        add(_, { confirm }, { onClose }) {
+            confirm("<!--saved--><div>x<!--new--></div>");
+            onClose();
+        },
+    });
+    await contains(":iframe .s_embed_code").click();
+    await contains("[data-action-id='editCode']").click();
+
+    await contains(".o-snippets-top-actions button:contains(Save)").click();
+    const savedEl = document.createElement("div");
+    savedEl.innerHTML = resultSave[0];
+    expect(savedEl.querySelector("template").innerHTML).toBe(
+        `<o-comment data-comment="saved"></o-comment>` +
+            `<div>x<o-comment data-comment="new"></o-comment></div>`
+    );
+    expect(savedEl.querySelector(".s_embed_code_embedded").innerHTML).toBe(
+        "<div>x<!--new--></div>"
+    );
 });
 
 function setupSaveAndReloadIframe() {

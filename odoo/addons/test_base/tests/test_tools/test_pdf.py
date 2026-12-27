@@ -15,7 +15,7 @@ from cryptography.x509.oid import NameOID
 
 from odoo.tests.common import TransactionCase, tagged
 from odoo.tools import pdf
-from odoo.tools.misc import file_open
+from odoo.tools.misc import file_open, mute_logger
 from odoo.tools.pdf import reshape_text
 from odoo.tools.pdf.incremental_pdf_merge import IncrementalPdfMerge, get_page_media_box
 from odoo.tools.pdf.signature import (
@@ -144,6 +144,40 @@ class TestPdf(TransactionCase):
         attachments = list(pdf_reader.get_attachments())
         self.assertEqual(len(attachments), 2)
 
+    def test_odoo_pdf_file_reader_attachment_name_not_pdf_text(self):
+        # A name written as UTF-8 is not valid PDF text ('ß' = C3 9F)
+        with file_open('base/tests/files/attachment_name_not_pdf_text.pdf', 'rb') as file:
+            pdf_reader = pdf.OdooPdfFileReader(file, strict=False)
+            names = [name for name, _data in pdf_reader.get_attachments()]
+        self.assertEqual(names, ['Rechnung_Gießen.xml'])
+
+    def test_odoo_pdf_file_reader_object_is_indirect_reference(self):
+        # macOS Preview can write `/Info 5 0 R` in the catalog, with `5 0 obj 4 0 R endobj`
+        objects = {
+            1: b"<< /Type /Catalog /Pages 2 0 R /Info 5 0 R >>",
+            2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            4: b"<< /Producer (macOS Quartz PDFContext, AppendMode 1.1) >>",
+            5: b"4 0 R",
+        }
+        data = bytearray(b"%PDF-1.4\n")
+        offsets = {}
+        for number, body in objects.items():
+            offsets[number] = len(data)
+            data += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+        xref = len(data)
+        data += b"xref\n0 6\n0000000000 65535 f \n"
+        data += b"".join(b"%010d 00000 n \n" % offsets[n] for n in range(1, 6))
+        data += b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
+
+        reader = pdf.OdooPdfFileReader(io.BytesIO(bytes(data)), strict=False)
+        pdf_writer = pdf.PdfFileWriter()
+        pdf_writer.clone_reader_document_root(reader)
+        self.assertEqual(pdf_writer._root_object['/Info']['/Producer'], 'macOS Quartz PDFContext, AppendMode 1.1')
+        out = io.BytesIO()
+        pdf_writer.write(out)
+        self.assertEqual(len(pdf.OdooPdfFileReader(out, strict=False).pages), 1)
+
     def test_merge_pdf(self):
         self.assertEqual(len(self.minimal_pdf_reader.pages), 1)
 
@@ -169,6 +203,14 @@ class TestPdf(TransactionCase):
         self.assertEqual(pdf_info['/Producer'], 'Odoo')
         self.assertEqual(pdf_info['/Creator'], 'Odoo')
         reader_buffer.close()
+
+    def test_fill_form_fields_page_without_fields(self):
+        pdf_writer = pdf.PdfFileWriter()
+        pdf_writer.append_pages_from_reader(self.minimal_pdf_reader)
+        self.assertFalse(pdf_writer.pages[0].get('/Annots'))
+
+        with self.assertNoLogs(level='WARNING'):
+            pdf.fill_form_fields_pdf(pdf_writer, {'field': 'value'})
 
     def tearDown(self):
         super().tearDown()
@@ -196,6 +238,89 @@ class TestPdf(TransactionCase):
 
         for i, expected_shape in enumerate(expected_shapes):
             self.assertEqual(processed_text[i], expected_shape)
+
+    def test_reshaping_arabic_text_with_numbers(self):
+        """
+        Test that numbers inside Arabic text keep their left-to-right digit order.
+        """
+        # ASCII numbers
+        processed_text = reshape_text("الأتعاب 1000 درهم و 1,250.50 درهم")
+        self.assertEqual(processed_text, "ﻢﻫﺭﺩ 1,250.50 ﻭ ﻢﻫﺭﺩ 1000 ﺏﺎﻌﺗﻵﺍ")
+
+        # Arabic numbers and separators
+        processed_text = reshape_text("المبلغ ١٬٢٥٠٫٥٠ ريال و ١٢،٥ ريال")
+        self.assertEqual(processed_text, "ﻝﺎﻳﺭ ١٢،٥ ﻭ ﻝﺎﻳﺭ ١٬٢٥٠٫٥٠ ﻎﻠﺒﻤﻟﺍ")
+
+        # No-break space
+        processed_text = reshape_text("المبلغ 1\u00A0000 درهم")
+        self.assertEqual(processed_text, "ﻢﻫﺭﺩ 1\u00A0000 ﻎﻠﺒﻤﻟﺍ")
+
+    def test_reshaping_arabic_text_with_brackets(self):
+        """
+        Test that brackets inside Arabic text are in the right order.
+        """
+        processed_text = reshape_text("الأتعاب (1000) درهم (نقدا)")
+        self.assertEqual(processed_text, "(ﺍﺪﻘﻧ) ﻢﻫﺭﺩ (1000) ﺏﺎﻌﺗﻵﺍ")
+
+    @mute_logger('odoo.tools.pdf')
+    def test_convert_to_pdfa_without_outlines(self):
+        """
+        Test converting a PDF without outlines dictionary to PDF/A.
+        """
+        pdf_writer = pdf.OdooPdfFileWriter()
+        pdf_writer.clone_reader_document_root(self.minimal_pdf_reader)
+        self.assertNotIn('/Outlines', pdf_writer._root_object)
+
+        pdf_writer.convert_to_pdfa()
+        self.assertTrue(pdf_writer.is_pdfa)
+
+    def test_unhashable_link_destination(self):
+        """ Test writing a PDF containing link annotations with unhashable
+        dictionary destinations. """
+        page = self.minimal_pdf_reader.pages[0]
+        page[pdf.NameObject('/Annots')] = pdf.ArrayObject([
+            pdf.DictionaryObject({
+                pdf.NameObject('/Subtype'): pdf.NameObject('/Link'),
+                pdf.NameObject('/Dest'): pdf.ArrayObject([
+                    pdf.DictionaryObject({pdf.NameObject('/Type'): pdf.NameObject('/Page')}),
+                    pdf.NameObject('/Fit'),
+                ]),
+            })
+        ])
+        pdf_writer = pdf.PdfFileWriter()
+        pdf_writer.add_page(page)
+
+        with io.BytesIO() as out:
+            pdf_writer.write(out)
+            result_reader = pdf.PdfFileReader(io.BytesIO(out.getvalue()))
+            self.assertEqual(len(result_reader.pages), 1)
+
+    @mute_logger('odoo.tools.pdf')
+    def test_is_pdfa_detection(self):
+        """
+        A PDF written by pypdf (e.g. one record split from a multi-record report) starts with
+        "%PDF-1.x" followed by a 4 bytes binary comment line: it must not be mistaken for a PDF/A,
+        otherwise the PDF/A conversion (Factur-X, ZATCA) is skipped.
+        """
+        def roundtrip(writer):
+            out = io.BytesIO()
+            writer.write(out)
+            reader = pdf.OdooPdfFileReader(io.BytesIO(out.getvalue()), strict=False)
+            cloned_writer = pdf.OdooPdfFileWriter()
+            cloned_writer.clone_reader_document_root(reader)
+            return cloned_writer
+
+        split_writer = pdf.PdfFileWriter()
+        split_writer.add_page(self.minimal_pdf_reader.pages[0])
+        cloned_writer = roundtrip(split_writer)
+        self.assertFalse(cloned_writer.is_pdfa)
+
+        cloned_writer.convert_to_pdfa()
+        cloned_writer.add_file_metadata(b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                                        b'<rdf:Description xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"><pdfaid:part>3</pdfaid:part>'
+                                        b'<pdfaid:conformance>B</pdfaid:conformance></rdf:Description></rdf:RDF></x:xmpmeta>')
+        pdfa_writer = roundtrip(cloned_writer)
+        self.assertTrue(pdfa_writer.is_pdfa)
 
 
 @tagged('at_install', '-post_install')  # LEGACY at_install

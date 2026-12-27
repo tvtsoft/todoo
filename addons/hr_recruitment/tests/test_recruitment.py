@@ -337,6 +337,28 @@ class TestRecruitment(MailCase, TransactionCase):
             app_2
         )
 
+    def test_applicant_refuse_duplicates_keeps_talent(self):
+        refuse_reason = self.env['hr.applicant.refuse.reason'].create([{'name': 'Fired'}])
+        pool = self.env['hr.talent.pool'].create({'name': 'Developers'})
+        talent = self.env['hr.applicant'].create({
+            'partner_name': 'Faruk Demo',
+            'email_from': 'refuse.duplicates@example.com',
+            'talent_pool_ids': [Command.set(pool.ids)],
+        })
+        applicant, duplicate = self.env['hr.applicant'].create([{
+            'partner_name': 'Faruk Demo',
+            'email_from': 'refuse.duplicates@example.com',
+        } for _i in range(2)])
+        wizard = self.env['applicant.get.refuse.reason'].create({
+            'refuse_reason_id': refuse_reason.id,
+            'applicant_ids': [applicant.id],
+            'duplicates': True,
+        })
+        self.assertEqual(wizard.duplicate_applicant_ids, duplicate)
+        wizard.action_refuse_reason_apply()
+        self.assertTrue(talent.active)
+        self.assertFalse(duplicate.active)
+
     def test_applicant_refuse_single_editable_body(self):
         officer = self.env['res.users'].create({
             'name': 'Refuse Officer',
@@ -605,6 +627,23 @@ class TestRecruitment(MailCase, TransactionCase):
             f"{source.job_id.name}+{source.source_id.name}"
         )
         self.assertEqual(source.alias_id.alias_name, expected_alias_name)
+
+    def test_create_employee_from_applicant_other_company(self):
+        """
+        The employee created from an applicant must be in the company of the
+        application, with its working hours, and not in the current company of the user
+        """
+        company_b = self.env['res.company'].create({'name': 'Company B'})
+        self.env.user.company_ids |= company_b
+        job = self.env['hr.job'].create({'name': 'Job B', 'company_id': company_b.id})
+        applicant = self.env['hr.applicant'].create({'partner_name': 'Test Applicant', 'job_id': job.id})
+        self.assertEqual(applicant.company_id, company_b)
+
+        employee = self.env['hr.employee'].browse(applicant.create_employee_from_applicant()['res_id'])
+
+        self.assertNotEqual(self.env.company.resource_calendar_id, company_b.resource_calendar_id)
+        self.assertEqual(employee.company_id, company_b)
+        self.assertEqual(employee.resource_calendar_id, company_b.resource_calendar_id)
 
     def test_default_template_applicant_refuse_reason_when_archived(self):
         """

@@ -1,5 +1,12 @@
 import { test, expect } from "@odoo/hoot";
-import { mountWithCleanup } from "@web/../tests/web_test_helpers";
+import { animationFrame } from "@odoo/hoot-dom";
+import {
+    contains,
+    mountWithCleanup,
+    onRpc,
+    patchWithCleanup,
+} from "@web/../tests/web_test_helpers";
+import { currencies } from "@web/core/currency";
 import { ClosePosPopup } from "@point_of_sale/app/components/popups/closing_popup/closing_popup";
 import { setupPosEnv } from "@point_of_sale/../tests/unit/utils";
 import { definePosModels } from "@point_of_sale/../tests/unit/data/generate_model_definitions";
@@ -70,4 +77,54 @@ test("validPms includes bank/cash methods with more than one payment", async () 
     });
 
     expect(popup.validPms.map((pm) => pm.id)).toEqual([10, 11]);
+});
+
+test("counted cash of a currency without decimals is not read as decimals", async () => {
+    const store = await setupPosEnv();
+    store.config.cash_control = true;
+    patchWithCleanup(currencies[store.config.currency_id.id], { digits: [69, 0] });
+    store.currency.decimal_places = 0;
+
+    const popup = await mountWithCleanup(ClosePosPopup, {
+        props: getProps({
+            default_cash_details: { ...getProps().default_cash_details, amount: 2000 },
+        }),
+    });
+
+    expect(popup.state.payments[1].counted).toBe("2,000");
+    expect(popup.getDifference(1)).toBe(0);
+    expect(popup.parseValidCounted("2,000")).toBe(2000);
+});
+
+test("closing the register blocks the UI while the session closes", async () => {
+    await setupPosEnv();
+    const closing = Promise.withResolvers();
+    onRpc("pos.session", "close_session_from_ui", async () => {
+        expect.step("close_session_from_ui");
+        await closing.promise;
+        return { status: false };
+    });
+    await mountWithCleanup(ClosePosPopup, { props: getProps() });
+
+    await contains(".close-pos-popup button:contains('Close Register')").click();
+    await expect.waitForSteps(["close_session_from_ui"]);
+    await animationFrame();
+    expect(".o_blockUI").toHaveCount(1);
+
+    closing.resolve();
+    await animationFrame();
+    expect(".o_blockUI").toHaveCount(0);
+});
+
+test("closing note is sent with the closing of the session", async () => {
+    await setupPosEnv();
+    onRpc("pos.session", "close_session_from_ui", ({ kwargs }) => {
+        expect.step(kwargs.context.closing_notes);
+        return { status: false };
+    });
+    const popup = await mountWithCleanup(ClosePosPopup, { props: getProps() });
+    popup.state.notes = "Closing early today";
+
+    await popup.closeSession();
+    expect.verifySteps(["Closing early today"]);
 });

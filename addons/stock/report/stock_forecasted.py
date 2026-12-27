@@ -171,7 +171,26 @@ class StockForecasted_Product_Product(models.AbstractModel):
         res['user_can_edit_pickings'] = self.env.user.has_group('stock.group_stock_user')
         return res
 
+    def _prepare_forecast_availability_line(self, quantity, move_out, move_in, replenishment_filled, product=False):
+        """Report line holding only the values needed to compute an availability.
+
+        Everything a full line adds for display purposes (source documents, display
+        names, formatted dates, reservation data) is left out.
+        """
+        product = product or move_out.product_id
+        return {
+            'quantity': product.uom_id.round(quantity),
+            'replenishment_filled': replenishment_filled,
+            'move_out': move_out,
+            'move_in': move_in,
+        }
+
     def _prepare_report_line(self, quantity, move_out=None, move_in=None, replenishment_filled=True, product=False, reserved_move=False, in_transit=False, read=True):
+        wanted_out_ids = self.env.context.get('forecast_availability_move_ids')
+        if wanted_out_ids is not None:
+            if move_out and move_out.id in wanted_out_ids:
+                return self._prepare_forecast_availability_line(quantity, move_out, move_in, replenishment_filled, product)
+            return {}
         product = product or (move_out.product_id if move_out else move_in.product_id)
         is_late = move_out.date < move_in.date if (move_out and move_in) else False
         delivery_late = move_out.state != 'done' and move_out.date < datetime.now() if move_out else False
@@ -344,10 +363,20 @@ class StockForecasted_Product_Product(models.AbstractModel):
 
         linked_moves_per_out = {}
         ins_ids = set(ins._ids)
+
+        outs_per_product = defaultdict(list)
         for out in outs:
-            # stop the rollup at the in moves: what feeds them is still outside the warehouse
-            linked_move_ids = out._rollup_move_origs(seen=OrderedSet(ins._ids)) - ins_ids
+            linked_move_ids = OrderedSet()
+            # Nodes to visit.
+            to_visit = out
+            while to_visit:
+                # Get Ids for all nodes to visit, Don't include in moves
+                move_ids = [move_id for move_id in to_visit._ids if move_id not in linked_move_ids and move_id not in ins_ids]
+                linked_move_ids.update(move_ids)
+                # Get parent/source nodes
+                to_visit = self.env['stock.move'].browse(move_ids).move_orig_ids
             linked_moves_per_out[out] = self.env['stock.move'].browse(linked_move_ids)
+            outs_per_product[out.product_id.id].append(out)
 
         # Gather all linked moves
         all_linked_move_ids = {
@@ -356,7 +385,7 @@ class StockForecasted_Product_Product(models.AbstractModel):
         all_linked_moves = self.env['stock.move'].browse(all_linked_move_ids)
 
         # Prewarm cache with sibling move's state/quantity
-        all_linked_moves.fetch(['move_orig_ids'])
+        all_linked_moves.fetch(['move_orig_ids', 'state', 'uom_id', 'quantity', 'product_id', 'product_qty', 'location_id'])
         all_linked_moves.move_orig_ids.fetch(['move_dest_ids'])
         all_linked_moves.move_orig_ids.move_dest_ids.fetch(['state', 'quantity'])
 
@@ -365,10 +394,6 @@ class StockForecasted_Product_Product(models.AbstractModel):
             linked_moves_per_out[out] = linked_moves.with_prefetch(
                 all_linked_moves._prefetch_ids
             )
-
-        outs_per_product = defaultdict(list)
-        for out in outs:
-            outs_per_product[out.product_id.id].append(out)
 
         dest_ids_to_in_ids, in_id_to_in_data = defaultdict(OrderedSet), {}
         ins_per_product = defaultdict(OrderedSet)
@@ -466,6 +491,11 @@ class StockForecasted_Product_Product(models.AbstractModel):
                 if not product.uom_id.is_zero(demand):
                     # Not reconciled
                     lines.append(self._prepare_report_line(demand, move_out=out, replenishment_filled=False, read=read))
+
+            # No `move_out` would be assigned further down and would be ignored later on, so skip it.
+            if self.env.context.get('forecast_availability_move_ids') is not None:
+                continue
+
             # Stock in transit
             if not product.uom_id.is_zero(transit_stock):
                 lines.append(self._prepare_report_line(transit_stock, product=product, in_transit=True, read=read))
@@ -480,6 +510,8 @@ class StockForecasted_Product_Product(models.AbstractModel):
                 if product.uom_id.is_zero(in_data['qty']):
                     continue
                 lines.append(self._prepare_report_line(in_data['qty'], move_in=in_data['move'], read=read))
+        if self.env.context.get('forecast_availability_move_ids') is not None:
+            lines = [line for line in lines if line]
         return lines
 
     def _free_stock_lines(self, product, free_stock, moves_data, wh_location_ids, read):

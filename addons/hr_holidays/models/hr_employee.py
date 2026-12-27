@@ -53,17 +53,16 @@ class HrEmployee(models.Model):
     leave_ids = fields.One2many('hr.leave', 'employee_id', groups="hr.group_hr_user")
 
     def _compute_current_work_entry_type_id(self):
-        self.current_work_entry_type_id = False
-
         holidays = self.env['hr.leave'].sudo().search([
             ('employee_id', 'in', self.ids),
+            ('work_entry_type_id.count_as', '=', 'absence'),
             ('date_from', '<=', fields.Datetime.now()),
             ('date_to', '>=', fields.Datetime.now()),
             ('state', '=', 'validate'),
         ])
-        for holiday in holidays:
-            employee = self.filtered(lambda e: e.id == holiday.employee_id.id)
-            employee.current_work_entry_type_id = holiday.work_entry_type_id.id
+        employee2work_entry_type = {holiday.employee_id: holiday.work_entry_type_id for holiday in holidays}
+        for employee in self:
+            employee.current_work_entry_type_id = employee2work_entry_type.get(employee, False)
 
     def _compute_presence_state(self):
         super()._compute_presence_state()
@@ -113,13 +112,9 @@ class HrEmployee(models.Model):
 
     def _compute_presence_icon(self):
         super()._compute_presence_icon()
-        dayfield = self._get_current_day_location_field()
         for employee in self:
-            today_employee_location_id = employee.sudo().exceptional_location_id or employee[dayfield]
             if employee.is_absent:
                 employee.hr_icon_display = f'presence_holiday_{"absent" if employee.hr_presence_state != "present" else "present"}'
-            elif today_employee_location_id:
-                employee.hr_icon_display = f'presence_{today_employee_location_id.location_type}'
             employee.show_hr_icon_display = True
 
     @api.model
@@ -213,11 +208,13 @@ class HrEmployee(models.Model):
         ``leave_date_from``, ``current_leave_state`` and ``is_absent`` come from the validated
         time off in progress; ``leave_date_to`` is the day the employee is back: the first
         working day after the end of that time off or of the public holiday in progress.
+        Time off counted as working time (e.g. home working) does not make the employee away.
         """
         # Used SUPERUSER_ID to forcefully get status of other user's leave, to bypass record rule
         now = fields.Datetime.now()
         holidays = self.env['hr.leave'].sudo().search([
             ('employee_id', 'in', self.ids),
+            ('work_entry_type_id.count_as', '=', 'absence'),
             ('date_from', '<=', now),
             ('date_to', '>=', now),
             ('state', '=', 'validate'),
@@ -275,7 +272,7 @@ class HrEmployee(models.Model):
                 continue
             employee.leave_date_from = min(emp_holidays.mapped('date_from')).date()
             employee.current_leave_state = emp_holidays[0].state
-            employee.is_absent = any(e_h.work_entry_type_id.count_as == 'absence' for e_h in emp_holidays)
+            employee.is_absent = True
 
     @api.depends('parent_id')
     def _compute_leave_manager(self):
@@ -309,6 +306,7 @@ class HrEmployee(models.Model):
         today_end = today_start + timedelta(1)
         holidays = self.env['hr.leave'].sudo().search([
             ('employee_id', '!=', False),
+            ('work_entry_type_id.count_as', '=', 'absence'),
             ('state', '=', 'validate'),
             ('date_from', '<', today_end),
             ('date_to', '>=', today_start),
@@ -585,7 +583,7 @@ class HrEmployee(models.Model):
         domain = [
             ('start_date', '<=', end_date),
             ('end_date', '>=', start_date),
-            ('company_id', '=', self.company_id.id or self.env.company.id),
+            ('company_id', 'in', self.company_id.ids or self.env.company.ids),
             '|',
             ('resource_calendar_id', '=', False),
             ('resource_calendar_id', 'in', self.resource_calendar_id.ids),
@@ -1039,22 +1037,25 @@ class HrEmployee(models.Model):
         :rtype: Intervals
         """
         adjusted_leaves = Intervals([])
-        for (start, stop, leave) in leave_intervals:
+        for (start, stop, leaves) in leave_intervals:
             tz = start.tzinfo
-            holiday = leave.holiday_id
-            leave_start = start
-            leave_stop = stop
-            if holiday and holiday.work_entry_type_request_unit == 'half_day':
-                if holiday.request_date_from_period == 'am':
-                    leave_start = datetime.combine(start.date(), time.min, tz)
-                if holiday.request_date_from_period == 'pm':
-                    leave_start = datetime.combine(start.date(), time(12), tz)
-                if holiday.request_date_to_period == 'am':
-                    leave_stop = datetime.combine(stop.date(), time(12), tz)
-                if holiday.request_date_to_period == 'pm':
-                    leave_stop = datetime.combine(stop.date() + timedelta(days=1), time.min, tz)
-            elif holiday and holiday.work_entry_type_request_unit == 'day':
-                leave_start = datetime.combine(start.date(), time.min, tz)
-                leave_stop = datetime.combine(stop.date() + timedelta(days=1), time.min, tz)
-            adjusted_leaves |= Intervals([(leave_start, leave_stop, leave)])
+            # overlapping leaves share one interval: adjust each on its own dates
+            for leave in leaves:
+                holiday = leave.holiday_id
+                leave_start = max(start, leave.date_from.astimezone(tz))
+                leave_stop = min(stop, leave.date_to.astimezone(tz))
+
+                if holiday and holiday.work_entry_type_request_unit == 'half_day':
+                    if holiday.request_date_from_period == 'am':
+                        leave_start = datetime.combine(leave_start.date(), time.min, tz)
+                    if holiday.request_date_from_period == 'pm':
+                        leave_start = datetime.combine(leave_start.date(), time(12), tz)
+                    if holiday.request_date_to_period == 'am':
+                        leave_stop = datetime.combine(leave_stop.date(), time(12), tz)
+                    if holiday.request_date_to_period == 'pm':
+                        leave_stop = datetime.combine(leave_stop.date() + timedelta(days=1), time.min, tz)
+                elif holiday and holiday.work_entry_type_request_unit == 'day':
+                    leave_start = datetime.combine(leave_start.date(), time.min, tz)
+                    leave_stop = datetime.combine(leave_stop.date() + timedelta(days=1), time.min, tz)
+                adjusted_leaves |= Intervals([(leave_start, leave_stop, leave)])
         return adjusted_leaves

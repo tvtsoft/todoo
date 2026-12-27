@@ -619,11 +619,27 @@ class TestUrlJoin(BaseCase):
             ('http://test.example.com', 'https://test2.example.com'),
             ('https://test.example.com', 'http://test.example.com'),
             ('https://example.com/p?example=test', 'https://example.com/q?example=example'),
+            ('http://example.com/b', 'http://example.com/bc'),
+            ('http://example.com/api/v1', 'http://example.com/api/v10/users'),
+            ('http://example.com/b', 'http://example.com/b%2Fc'),
         ]
         for base, extra in to_fail:
             with self.subTest(base=base, extra=extra):
                 with self.assertRaises(ValueError):
                     urls.urljoin(base, extra)
+
+    def test_absolute_url_under_base_path(self):
+        to_pass = [
+            ('http://example.com', 'http://example.com', 'http://example.com'),
+            ('http://example.com', 'http://example.com/c', 'http://example.com/c'),
+            ('http://example.com/b', 'http://example.com/b', 'http://example.com/b'),
+            ('http://example.com/b', 'http://example.com/b/c', 'http://example.com/b/c'),
+            ('http://example.com/b/', 'http://example.com/b/c', 'http://example.com/b/c'),
+            ('http://example.com/b', 'http://example.com/b/c?q=1#f', 'http://example.com/b/c?q=1#f'),
+        ]
+        for base, extra, expected in to_pass:
+            with self.subTest(base=base, extra=extra):
+                self.assertEqual(urls.urljoin(base, extra), expected)
 
     def test_dot_segments_not_allowed(self):
         urls_with_dot = [
@@ -839,3 +855,22 @@ class TestFormatAmountFunction(TransactionCase):
         # Has no effect on number having same decimal and thousandth seperator - currency position after
         self.currency_object_format_amount.position = "after"
         self.assert_format_amount(10000, "10#000%sfA" % "\N{NO-BREAK SPACE}", False, "GFL")
+
+
+@tagged('at_install', '-post_install')
+class TestHumanSize(BaseCase):
+
+    def test_human_size(self):
+        self.assertFalse(misc.human_size(0))
+        cases = [
+            (0.5, "0.50 bytes"),
+            (1023, "1023.00 bytes"),
+            (1024, "1.00 Kb"),
+            (1024 ** 2 - 1, "1.00 Mb"),
+            (1024 ** 2, "1.00 Mb"),
+            (1024 ** 3 - 1, "1.00 Gb"),
+            (1024 ** 4, "1.00 Tb"),
+        ]
+        for size, expected in cases:
+            with self.subTest(size=size):
+                self.assertEqual(misc.human_size(size), expected)

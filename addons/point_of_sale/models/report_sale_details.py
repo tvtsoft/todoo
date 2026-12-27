@@ -173,7 +173,7 @@ class ReportPoint_Of_SaleReport_Saledetails(models.AbstractModel):
 
         cash_moves_by_session = {
             session.id: lines
-            for session, lines in StatementLine._read_group(
+            for session, lines in StatementLine.sudo()._read_group(
                 [('pos_session_id', 'in', sessions.ids)],
                 ['pos_session_id'],
                 ['id:recordset'],
@@ -182,7 +182,17 @@ class ReportPoint_Of_SaleReport_Saledetails(models.AbstractModel):
 
         for session in sessions:
             cash_counted = session.closing_balance or 0
-            related_moves = cash_moves_by_session.get(session.id, [])
+            related_moves = cash_moves_by_session.get(session.id, StatementLine).sorted('id')
+            last_move = related_moves[-1:]
+            closing_correction = last_move if session.state == 'closed' and last_move.move_id.line_ids.account_id & (
+                last_move.journal_id.profit_account_id | last_move.journal_id.loss_account_id
+            ) else StatementLine
+            expected_cash = session.opening_balance + sum((related_moves - closing_correction).mapped('amount'))
+            if session.state != 'closed':
+                expected_cash += sum(session._get_order_for_session_closing().filtered(
+                    lambda o: not o.is_singly_invoiced and not o.is_globally_invoiced,
+                ).payment_ids.filtered(lambda pay: pay.payment_method_id.type == 'cash').mapped('amount'))
+            expected_cash = session.currency_id.round(expected_cash)
             is_cash_method = False
             for p in payments:
                 if p['session'] != session.id:
@@ -190,7 +200,7 @@ class ReportPoint_Of_SaleReport_Saledetails(models.AbstractModel):
 
                 if p['cash']:
                     is_cash_method = True
-                    p['final_count'] = p['total'] + session.opening_balance
+                    p['final_count'] = expected_cash
                     p['money_counted'] = cash_counted
                     p['money_difference'] = p['money_counted'] - p['final_count']
 
@@ -212,10 +222,14 @@ class ReportPoint_Of_SaleReport_Saledetails(models.AbstractModel):
                     p['count'] = True
                     continue
 
-                move = session.correction_move_ids
+                # A session has one correction move per bank payment method with a closing difference
+                pm = PosPaymentMethod.browse(p['id'])
+                pm_names = {pm.with_context(lang=lang).name for lang, _name in self.env['res.lang'].get_installed()}
+                move = session.correction_move_ids.filtered(
+                    lambda m: m.journal_id == pm.journal_id and pm_names.intersection(m.line_ids.mapped('name'))
+                )[:1]
 
                 if move:
-                    pm = PosPaymentMethod.browse(p['id'])
                     loss = any(l.account_id == pm.journal_id.loss_account_id for l in move.line_ids)
                     profit = any(l.account_id == pm.journal_id.profit_account_id for l in move.line_ids)
 
@@ -245,7 +259,7 @@ class ReportPoint_Of_SaleReport_Saledetails(models.AbstractModel):
             if not is_cash_method:
                 cash_name = _('Cash %(session_name)s', session_name=session.name)
                 previous_session = PosSession.search([('id', '<', session.id), ('state', '=', 'closed'), ('config_id', '=', session.config_id.id)], limit=1)
-                final_count = previous_session.closing_balance
+                final_count = expected_cash
                 cash_difference = session.closing_balance - final_count
                 cash_moves = self.env['account.bank.statement.line'].search([('pos_session_id', '=', session.id)], order='date asc')
                 cash_in_out_list = []
@@ -447,7 +461,9 @@ class ReportPoint_Of_SaleReport_Saledetails(models.AbstractModel):
         }
 
     def _get_product_total_amount(self, line):
-        return line.currency_id.round(line.price_unit * line.qty * (100 - line.discount) / 100.0)
+        # Lines of refund orders store their subtotals with the sign inverted: use the same sign
+        refund_sign = -1 if line.order_id.is_refund else 1
+        return line.currency_id.round(line.price_unit * line.qty * (100 - line.discount) / 100.0) * refund_sign
 
     def _is_refund_order_line(self, line):
         return line.order_id.is_refund_or_negative()

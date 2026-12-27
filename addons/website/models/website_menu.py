@@ -236,10 +236,15 @@ class WebsiteMenu(models.Model):
         self.env.transaction.invalidate_ormcache('templates')
         default_menu = self.env.ref('website.main_menu', raise_if_not_found=False)
         menus_to_remove = self
-        for menu in self.filtered(lambda m: default_menu and m.parent_id.id == default_menu.id):
-            menus_to_remove |= self.env['website.menu'].search([('url', '=', menu.url),
+        default_menus = self.filtered(lambda m: default_menu and m.parent_id.id == default_menu.id)
+        if default_menus:
+            # The copies of a default menu are in the main menu of each website
+            # (see create()); menus of other menu trees may link the same URL.
+            website_main_menus = self.env['website'].search([]).menu_id
+            menus_to_remove |= self.env['website.menu'].search([('url', 'in', default_menus.mapped('url')),
                                                                 ('website_id', '!=', False),
-                                                                ('id', '!=', menu.id)])
+                                                                ('parent_id', 'child_of', website_main_menus.ids),
+                                                                ('id', 'not in', default_menus.ids)])
         return super(WebsiteMenu, menus_to_remove).unlink()
 
     @api.ondelete(at_uninstall=False)
@@ -247,6 +252,15 @@ class WebsiteMenu(models.Model):
         main_menu = self.env.ref('website.main_menu', raise_if_not_found=False)
         if main_menu and main_menu in self:
             raise UserError(_("You cannot delete this website menu as this serves as the default parent menu for new websites (e.g., /shop, /event, ...)."))
+
+    @api.model
+    def _get_view(self, view_id=None, view_type='form', **options):
+        arch, view = super()._get_view(view_id, view_type, **options)
+        if view_type == 'search':
+            # TODO remove in master and remove the Group By URL from the view.
+            for node in arch.xpath("//filter[@name='group_by_url']"):
+                node.getparent().remove(node)
+        return arch, view
 
     def _compute_visible(self):
         for menu in self:

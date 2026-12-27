@@ -473,9 +473,11 @@ actual arch.
 
                     # During an upgrade, we can only use the views that have been
                     # fully upgraded already.
-                    if not self.pool.ready and sibling_primary_views and self.pool._init_modules:
-                        sql = sibling_primary_views._get_filter_xmlid_query(modules=tuple(self.pool._init_modules))
-                        loaded_view_ids = {id_ for id_, in self.env.execute_query(sql)}
+                    if not self.pool.ready and sibling_primary_views:
+                        loaded_view_ids = set()
+                        if self.pool._init_modules:
+                            sql = sibling_primary_views._get_filter_xmlid_query(modules=tuple(self.pool._init_modules))
+                            loaded_view_ids = {id_ for id_, in self.env.execute_query(sql)}
                         loaded_view_ids.update({
                             id
                             for id, xid in (sibling_primary_views - views.browse(loaded_view_ids)).get_external_id().items()
@@ -1133,6 +1135,17 @@ actual arch.
     # ------------------------------------------------------
 
     @api.model
+    def _raise_error(self, error):
+        kind, value = error
+        if kind == 'missing_template':
+            raise MissingError(self.env._("Template not found: '%s'", value))
+        if kind == 'missing_external':
+            raise MissingError(self.env._("External ID can not be loaded: %s", value))
+        if kind == 'syntax':
+            raise SyntaxError(value)
+        raise AssertionError(f'Unknown template error kind: {kind}')
+
+    @api.model
     def _get_cached_template_prefetched_keys(self):
         return ['id', 'key', 'active', 'type']
 
@@ -1170,13 +1183,13 @@ actual arch.
                 view = info['view']
                 error = info['error']
             else:
-                error = SyntaxError('Error compiling template')
+                error = ('syntax', 'Error compiling template')
         info = {
             f: view[f] if view else None
             for f in self._get_cached_template_prefetched_keys()
         }
         if not view and not error:
-            error = MissingError(self.env._("Template not found: '%s'", id_or_xmlid))
+            error = ('missing_template', id_or_xmlid)
         info['error'] = error
         return info
 
@@ -1184,7 +1197,7 @@ actual arch.
     def _get_template_view(self, id_or_xmlid: int | str, raise_if_not_found=True) -> models.BaseModel:
         info = self._get_cached_template_info(id_or_xmlid)
         if info['error'] and raise_if_not_found:
-            raise info['error']
+            self._raise_error(info['error'])
         return self.env['ir.ui.view'].browse(info['id'])
 
     @api.model
@@ -3274,7 +3287,7 @@ class Base(models.AbstractModel):
         :rtype: list
         """
         return [
-            'change_default', 'context', 'currency_field', 'definition_record', 'definition_record_field', 'digits', 'min_display_digits', 'domain',
+            'change_default', 'context', 'currency_field', 'definition_record', 'definition_record_field', 'digits', 'min_display_digits', 'domain', 'exportable',
             'aggregator', 'groups', 'help', 'model_field', 'name', 'readonly', 'related', 'relation', 'relation_field', 'required', 'searchable',
             'selection', 'size', 'sortable', 'store', 'string', 'translate', 'trim', 'type', 'groupable', 'falsy_value_label', 'group_expand',
         ]

@@ -482,7 +482,7 @@ class ProductTemplate(models.Model):
             "name": self.display_name,
             "image_1920": image,
             "product_tmpl_id": self.id,
-            "sequence": self.product_template_image_ids.sorted("sequence")[:1].sequence - 1,
+            "sequence": min(self.product_template_image_ids.mapped("sequence"), default=0) - 1,
         })
 
     def _set_main_image_from_extra_images(self):
@@ -1060,8 +1060,12 @@ class ProductTemplate(models.Model):
 
         if combination_info["hide_price"]:
             # If the price should be hidden, we don't want to send any price information regarding
-            # the product
-            combination_info["compare_list_price"] = 0
+            # the product, including the price before discount
+            combination_info.update({
+                'compare_list_price': 0,
+                'has_discounted_price': False,
+                'list_price': combination_info['price'],
+            })
 
         if product_or_template._has_multiple_uoms():
             # for packaging pricings
@@ -1070,6 +1074,14 @@ class ProductTemplate(models.Model):
                 uom_price = pricelist._get_product_price(  # unit price in packaging UOM
                     product=product_or_template, quantity=quantity, uom=product_uom
                 )
+                if product_taxes:
+                    uom_price = product_or_template._apply_taxes_to_price(
+                        uom_price,
+                        currency,
+                        product_taxes=product_taxes,
+                        taxes=taxes,
+                        website=website,
+                    )
                 base_uom_price = product_uom._compute_price(  # convert packaging prices to base UOM
                     price=uom_price, to_unit=product_or_template.uom_id
                 )
@@ -1083,13 +1095,7 @@ class ProductTemplate(models.Model):
             product_sudo = product_or_template.sudo()
             minimum_quantity = request.cart._get_remaining_minimum_qty(product_sudo, uom=uom)
             if minimum_quantity > 1:
-                combination_info.update({
-                    "minimum_qty": minimum_quantity,
-                    "minimum_qty_reached_message": self.env._(
-                        "The minimum quantity to purchase this product is %(min_qty)s.",
-                        min_qty=minimum_quantity,
-                    ),
-                })
+                combination_info["minimum_qty"] = minimum_quantity
 
         if product_or_template.type == "combo":
             # The max quantity of a combo product is the max quantity of its combo with the lowest
@@ -1418,7 +1424,28 @@ class ProductTemplate(models.Model):
         If the template has no images, the template itself is returned.
         """
         self.ensure_one()
-        return self.product_template_image_ids.sorted("sequence") or self
+        return (
+            self.product_template_image_ids.sorted("sequence").filtered(
+                lambda image: not image.has_attribute_value
+            )
+            or self
+        )
+
+    def _get_shop_images(self):
+        """Return the primary and secondary images to display on the shop page.
+
+        If the template has no primary or secondary images, fall back on the first 2 product images.
+        """
+        self.ensure_one()
+        all_images = self.product_template_image_ids.sorted("sequence")
+        Image = self.env["product.image"]
+        primary_image = next((i for i in all_images if i.type == "primary"), Image) or next(
+            (i for i in all_images if not i.type), Image
+        )
+        secondary_image = next((i for i in all_images if i.type == "secondary"), Image) or next(
+            (i for i in all_images - primary_image), Image
+        )
+        return (primary_image + secondary_image) or self
 
     def _get_product_page_documents(self, variant=None):
         self.ensure_one()
@@ -1726,12 +1753,13 @@ class ProductTemplate(models.Model):
             prices = request.pricelist._get_products_price(
                 variants, quantity=1, currency=website.currency_id
             )
+            product_url = self._get_localized_absolute_url()
             vals = {
                 "@type": "ProductGroup",
-                "@id": f"{base_url}{self.website_url}/#productgroup",
+                "@id": f"{product_url}/#productgroup",
                 "name": self.name,
                 "image": f"{base_url}{website.image_url(self, 'image_1920')}",
-                "url": f"{base_url}{self.website_url}",
+                "url": product_url,
                 "hasVariant": [
                     variant._prepare_jsonld_vals(precomputed_price=prices.get(variant.id))
                     for variant in variants
@@ -1865,7 +1893,7 @@ class ProductTemplate(models.Model):
         if query_params:
             url = url._replace(query=urlencode(query_params, doseq=True))
 
-        return url.geturl()
+        return self.env["ir.http"]._url_for(url.geturl()) if request else url.geturl()
 
     def _can_be_added_to_comparison(self):
         self.ensure_one()
@@ -1987,7 +2015,7 @@ class ProductTemplate(models.Model):
         :return: A dict containing additional data about the specified product.
         """
         data = super()._get_additional_configurator_data(
-            product_or_template, date, currency, pricelist, **kwargs
+            product_or_template, date, currency, pricelist, uom=uom, **kwargs
         )
 
         if (website := self.env.website) and product_or_template.is_product_variant:
@@ -2005,34 +2033,48 @@ class ProductTemplate(models.Model):
             website = self.env.website or self.env["website"].browse(
                 self.env.context.get("host_id")
             )
-            if not website.with_context(website_id=website.id).is_view_active(
-                "website_sale.product_comment"
+            if (
+                self.env.user._is_public()
+                or not website.with_context(website_id=website.id).is_view_active(
+                    "website_sale.product_comment"
+                )
             ):
                 return [(Domain.TRUE, "write")]
         return super()._mail_get_operation_for_mail_message_operation(message_operation)
 
     @api.model
     def _create_extra_variant_images(self):
+        """Duplicate all template and variant main images as extra images.
+
+        The main images are stored as image fields (`image_1920` for templates and
+        `image_variant_1920` for variants), and the extra images are stored as `product.image`
+        records.
+
+        This method should only be called once, when the module is installed, to migrate existing
+        main images to extra images.
+        """
+        templates = self.env["product.template"].search([("image_1920", "!=", False)])
+        if not templates:
+            return
+
+        variants = templates.product_variant_ids
+        # Prefetch everything the loop below needs in as few batched queries as possible, instead
+        # of letting each field access lazily trigger its own.
+        templates.fetch(["display_name", "image_1920"])
+        variants.fetch([
+            "display_name",
+            "image_variant_1920",
+            "product_template_attribute_value_ids",
+        ])
+
         image_vals = []
-        for template in self.env["product.template"].search([("image_1920", "!=", False)]):
-            template_image = template.image_1920
-            first_extra_image = template.product_template_image_ids.sorted("sequence")[:1]
-            add_template_main_image = template_image.content != first_extra_image.image_1920.content
+        for template in templates:
             template_main_image_ptavs = self.env["product.template.attribute.value"]
 
             for product in template.product_variant_ids:
                 variant_image = product.image_variant_1920
-                first_extra_image_product = product.variant_image_ids.sorted("sequence")[:1]
-                if (
-                    add_template_main_image
-                    and not variant_image
-                    and template_image.content == product.image_1920.content
-                ):
+                if not variant_image:
                     template_main_image_ptavs |= product.product_template_attribute_value_ids
-                if (
-                    not variant_image
-                    or variant_image.content == first_extra_image_product.image_1920.content
-                ):
                     continue
 
                 image_vals.append({
@@ -2042,20 +2084,20 @@ class ProductTemplate(models.Model):
                         Command.set(product.product_template_attribute_value_ids.ids)
                     ],
                     "image_1920": variant_image,
-                    "sequence": first_extra_image_product.sequence - 1,
+                    "sequence": 11,
                 })
 
-            if add_template_main_image:
-                image_vals = [
-                    {
-                        "name": template.display_name,
-                        "product_tmpl_id": template.id,
-                        "attribute_value_ids": [Command.set(template_main_image_ptavs.ids)]
-                        if template_main_image_ptavs and len(template.product_variant_ids) > 1
-                        else False,
-                        "image_1920": template_image,
-                        "sequence": first_extra_image.sequence - 1,
-                    }
-                ] + image_vals  # Make sure the template image is created before the variant images.
+            image_vals.append({
+                "name": template.display_name,
+                "product_tmpl_id": template.id,
+                "attribute_value_ids": [Command.set(template_main_image_ptavs.ids)]
+                if template_main_image_ptavs and len(template.product_variant_ids) > 1
+                else False,
+                "image_1920": template.image_1920,
+                # Insert the template's main image before the variants' main images.
+                "sequence": 10,
+            })
 
+        # TODO(loti): this can be prohibitively slow or cause memory issues if there are many images
+        # to create. Investigate alternatives.
         self.env["product.image"].with_context(skip_update_main_image=True).create(image_vals)

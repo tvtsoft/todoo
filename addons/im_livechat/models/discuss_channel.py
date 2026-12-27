@@ -1,6 +1,7 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
 import json
+from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 from markupsafe import Markup
@@ -229,6 +230,9 @@ class DiscussChannel(models.Model):
     _livechat_failure_idx = models.Index(
         "(livechat_failure) WHERE livechat_failure IN ('no_answer', 'no_agent')",
     )
+    _livechat_status_need_help_idx = models.Index(
+        "(livechat_status) WHERE livechat_status = 'need_help'",
+    )
     _livechat_is_escalated_idx = models.Index(
         "(livechat_is_escalated) WHERE livechat_is_escalated IS TRUE",
     )
@@ -254,7 +258,11 @@ class DiscussChannel(models.Model):
         need_help_after = self.filtered(lambda c: c.livechat_status == "need_help")
         group_livechat_user = self.env.ref("im_livechat.im_livechat_group_user")
         store = Store(bus_channel=group_livechat_user, bus_subchannel="LOOKING_FOR_HELP")
-        store.add(need_help_after - need_help_before, "_store_channel_fields")
+        new_need_help = need_help_after - need_help_before
+        store.add(new_need_help, "_store_channel_fields")
+        # the last message gives the chat its time and preview in the messaging menu
+        store.add(new_need_help._get_last_messages(), "_store_message_fields")
+        store.add(new_need_help, {"last_message_fetched": True})
         store.add(need_help_before - need_help_after, ["livechat_status"])
         if "livechat_expertise_ids" in vals:
             store.add(need_help_after, lambda res: res.many("livechat_expertise_ids", ["name", "color"]))
@@ -581,7 +589,7 @@ class DiscussChannel(models.Model):
         stale_sessions = self.search([
             ("channel_type", "=", "livechat"),
             ("livechat_end_dt", "=", False),
-            ("last_interest_dt", "<=", "-1d"),
+            ("last_interest_dt", "<=", fields.Datetime.now() - timedelta(days=1)),
             ("livechat_agent_partner_ids", "=", False),
         ])
         stale_sessions.livechat_end_dt = fields.Datetime.now()

@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, mockDate, test } from "@odoo/hoot";
+import { afterEach, beforeEach, describe, expect, mockDate, test } from "@odoo/hoot";
 import { MockServer, onRpc, patchWithCleanup } from "@web/../tests/web_test_helpers";
 import { location } from "@web/core/browser/browser";
 import { registry } from "@web/core/registry";
+import { patch } from "@web/core/utils/patch";
 import { definePosSelfModels } from "../data/generate_model_definitions";
 import {
     addComboProduct,
@@ -717,6 +718,39 @@ test("verifyCart", async () => {
     }
 });
 
+test("verifyCart removes lines whose category hour window has closed", async () => {
+    const store = await setupSelfPosEnv();
+    const models = store.models;
+    await getFilledSelfOrder(store);
+
+    models["pos.category"].get(1).update({
+        hour_after: 10,
+        hour_until: 12,
+    });
+    mockDate("2025-11-29 18:00:00");
+
+    const result = store.verifyCart();
+    expect(result).toBe(false);
+    expect(store.currentOrder.lines).toHaveLength(1);
+    expect(store.currentOrder.lines[0].product_id.product_tmpl_id.id).toBe(6);
+});
+
+test("verifyCart keeps combo choices from unavailable categories", async () => {
+    const store = await setupSelfPosEnv();
+    const models = store.models;
+    const comboLine = await addComboProduct(store);
+    const categ1 = models["pos.category"].get(1);
+    const categ2 = models["pos.category"].get(2);
+
+    comboLine.combo_line_ids[0].product_id.product_tmpl_id.update({ pos_categ_ids: [categ1] });
+    store.config.limit_categories = true;
+    store.config.iface_available_categ_ids = [categ2];
+    store.initProducts();
+
+    expect(store.verifyCart()).toBe(true);
+    expect(store.currentOrder.lines).toHaveLength(3);
+});
+
 test("getProductPriceInfo", async () => {
     const store = await setupSelfPosEnv();
     const order = await getFilledSelfOrder(store);
@@ -736,6 +770,10 @@ test("getProductPriceInfo", async () => {
     expect(store.getProductPriceInfo(product5).pricelist_price).toBe(222);
     product5.list_price = savedList;
     variant5.lst_price = savedLst;
+
+    const product101 = models["product.template"].get(101);
+    product101.product_variant_ids[0].lst_price = 12;
+    expect(store.getProductPriceInfo(product101).pricelist_price).toBe(10);
 
     expect(store.getProductPriceInfo(product5).pricelist_price).toBe(100);
 
@@ -873,6 +911,22 @@ test("syncs the local draft order and its lines, reusing the same order", async 
     expect(store.models["pos.order"].length).toBe(1);
 });
 
+test("sendDraftOrderToServer returns the synced order when local orders are reset meanwhile", async () => {
+    const store = await setupSelfPosEnv();
+    const order = await getFilledSelfOrder(store);
+    onRpc("/pos-self-order/process-order/kiosk", () => {
+        for (const o of store.models["pos.order"].getAll()) {
+            o.delete();
+        }
+        store.selectedOrderUuid = null;
+    });
+
+    const syncOrder = await store.sendDraftOrderToServer();
+    expect(syncOrder.uuid).toBe(order.uuid);
+    expect(syncOrder.id).toBeOfType("number");
+    expect(store.models["pos.order"].getBy("uuid", order.uuid)).toBe(syncOrder);
+});
+
 test("sendDraftOrderToServer updateLastOrderChange", async () => {
     const store = await setupSelfPosEnv("mobile", "table", "meal");
     const order = await getFilledSelfOrder(store);
@@ -881,6 +935,32 @@ test("sendDraftOrderToServer updateLastOrderChange", async () => {
     await store.addToCart(product1, 1, "");
     await store.sendDraftOrderToServer();
     expect(Object.keys(order.prep_order_ids[0].prep_line_ids)).toHaveLength(3);
+});
+
+test("confirmOrder syncs a general note added after the first sync", async () => {
+    const store = await setupSelfPosEnv("mobile");
+    const order = await getFilledSelfOrder(store);
+    await store.confirmOrder();
+
+    order.general_customer_note = "No onions";
+    await store.confirmOrder();
+
+    const [serverOrder] = MockServer.env["pos.order"].read([order.id], ["general_customer_note"]);
+    expect(serverOrder.general_customer_note).toBe("No onions");
+});
+
+test("cancelOrder reverts an unsent general note", async () => {
+    const store = await setupSelfPosEnv("mobile");
+    const order = await getFilledSelfOrder(store);
+    await store.confirmOrder();
+
+    order.general_customer_note = "No onions";
+    store.cancelOrder();
+    expect(order.general_customer_note).toBe("");
+    await store.confirmOrder();
+
+    const [serverOrder] = MockServer.env["pos.order"].read([order.id], ["general_customer_note"]);
+    expect(serverOrder.general_customer_note).toBe("");
 });
 
 describe("setOrderPrices", () => {
@@ -1010,7 +1090,51 @@ test("resetCategorySelection", async () => {
     expect(store.currentCategory.id).toBe(ctg1.id);
 });
 
+describe("confirmOrder redirection", () => {
+    const getNavigatedRoute = async (store) => {
+        let route;
+        patch(store.router, {
+            navigate(routeName) {
+                route = routeName;
+            },
+        });
+        await getFilledSelfOrder(store);
+        await store.confirmOrder();
+        return route;
+    };
+
+    test("no payment method redirects to confirmation page", async () => {
+        const store = await setupSelfPosEnv();
+        expect(store.hasPaymentMethod()).toBe(false);
+        expect(await getNavigatedRoute(store)).toBe("confirmation");
+    });
+
+    test("cash method without provider redirects to confirmation page", async () => {
+        const store = await setupSelfPosEnv();
+        store.models["pos.payment.method"].create({
+            name: "Cash",
+            type: "cash",
+            payment_provider: false,
+        });
+        expect(store.hasPaymentMethod()).toBe(false);
+        expect(await getNavigatedRoute(store)).toBe("confirmation");
+    });
+
+    test("only a cash machine redirects to payment page", async () => {
+        const store = await setupSelfPosEnv();
+        store.models["pos.payment.method"].create({
+            name: "CashMachine",
+            type: "cash",
+            payment_provider: "mock_cash_machine",
+            payment_method_type: "cash_machine",
+        });
+        expect(store.hasPaymentMethod()).toBe(true);
+        expect(await getNavigatedRoute(store)).toBe("payment");
+    });
+});
+
 describe("printOrderChanges", () => {
+    let ctx;
     beforeEach(async () => {
         const store = await setupSelfPosEnv("kiosk", "counter", "each", {}, true);
 
@@ -1019,13 +1143,13 @@ describe("printOrderChanges", () => {
             relPrinter.delete();
         }
 
-        this.posPrinter = store.models["pos.printer"].create({
+        const posPrinter = store.models["pos.printer"].create({
             product_categories_ids: [],
             pos_config_ids: [store.config],
             printer_type: "epson_epos",
         });
 
-        store.config.preparation_printer_ids = [this.posPrinter];
+        store.config.preparation_printer_ids = [posPrinter];
         await store.ticketPrinter.initPrinters();
 
         const printedData = [];
@@ -1039,10 +1163,9 @@ describe("printOrderChanges", () => {
             },
         });
 
-        this.printedData = printedData;
-        this.getPrintedOrderLines = () => {
-            expect(this.printedData.length).toBe(1);
-            return this.printedData[0];
+        const getPrintedOrderLines = () => {
+            expect(printedData.length).toBe(1);
+            return printedData[0];
         };
 
         const cat1 = store.models["pos.category"].get(1);
@@ -1092,68 +1215,74 @@ describe("printOrderChanges", () => {
         expect(orderLines[4].product_id.pos_categ_ids[0]).toBe(cat2);
         expect(orderLines[4].product_id.pos_categ_ids[1]).toBe(cat3);
 
-        this.store = store;
-        this.cat1 = cat1;
-        this.cat2 = cat2;
-        this.comboTemplateCat = cat3;
-
-        this.comboTemplate = comboTemplate;
-        this.comboProduct1 = comboItem1.product_id;
-        this.comboProduct2 = comboItem2.product_id;
-
-        this.testProduct1 = testProduct1;
-        this.testProduct2 = testProduct2;
+        ctx = {
+            store,
+            posPrinter,
+            printedData,
+            getPrintedOrderLines,
+            cat1,
+            cat2,
+            comboTemplateCat: cat3,
+            comboTemplate,
+            comboProduct1: comboItem1.product_id,
+            comboProduct2: comboItem2.product_id,
+            testProduct1,
+            testProduct2,
+        };
+    });
+    afterEach(() => {
+        ctx = null;
     });
 
     test("all matching lines", async () => {
-        this.posPrinter.product_categories_ids = [this.cat1, this.cat2];
-        await this.store.ticketPrinter.printOrderChanges({ order: this.store.currentOrder });
-        const orderLines = this.getPrintedOrderLines();
+        ctx.posPrinter.product_categories_ids = [ctx.cat1, ctx.cat2];
+        await ctx.store.ticketPrinter.printOrderChanges({ order: ctx.store.currentOrder });
+        const orderLines = ctx.getPrintedOrderLines();
         expect(orderLines.length).toBe(5);
-        expect(orderLines[0]).toInclude(this.comboTemplate.name);
-        expect(orderLines[1]).toInclude(this.comboProduct2.name);
-        expect(orderLines[2]).toInclude(this.comboProduct1.name);
-        expect(orderLines[3]).toInclude(this.testProduct1.name);
-        expect(orderLines[4]).toInclude(this.testProduct2.name);
+        expect(orderLines[0]).toInclude(ctx.comboTemplate.name);
+        expect(orderLines[1]).toInclude(ctx.comboProduct2.name);
+        expect(orderLines[2]).toInclude(ctx.comboProduct1.name);
+        expect(orderLines[3]).toInclude(ctx.testProduct1.name);
+        expect(orderLines[4]).toInclude(ctx.testProduct2.name);
     });
 
     test("combo lines and other lines are filtered cat1", async () => {
-        this.posPrinter.product_categories_ids = [this.cat1];
-        await this.store.ticketPrinter.printOrderChanges({ order: this.store.currentOrder });
-        const orderLines = this.getPrintedOrderLines();
+        ctx.posPrinter.product_categories_ids = [ctx.cat1];
+        await ctx.store.ticketPrinter.printOrderChanges({ order: ctx.store.currentOrder });
+        const orderLines = ctx.getPrintedOrderLines();
         expect(orderLines.length).toBe(3);
-        expect(orderLines[0]).toInclude(this.comboTemplate.name);
-        expect(orderLines[1]).toInclude(this.comboProduct1.name);
-        expect(orderLines[2]).toInclude(this.testProduct1.name);
+        expect(orderLines[0]).toInclude(ctx.comboTemplate.name);
+        expect(orderLines[1]).toInclude(ctx.comboProduct1.name);
+        expect(orderLines[2]).toInclude(ctx.testProduct1.name);
     });
 
     test("combo lines and other lines are filtered cat2", async () => {
-        this.posPrinter.product_categories_ids = [this.cat2];
-        await this.store.ticketPrinter.printOrderChanges({ order: this.store.currentOrder });
-        const orderLines = this.getPrintedOrderLines();
+        ctx.posPrinter.product_categories_ids = [ctx.cat2];
+        await ctx.store.ticketPrinter.printOrderChanges({ order: ctx.store.currentOrder });
+        const orderLines = ctx.getPrintedOrderLines();
         expect(orderLines.length).toBe(3);
-        expect(orderLines[0]).toInclude(this.comboTemplate.name);
-        expect(orderLines[1]).toInclude(this.comboProduct2.name);
-        expect(orderLines[2]).toInclude(this.testProduct2.name);
+        expect(orderLines[0]).toInclude(ctx.comboTemplate.name);
+        expect(orderLines[1]).toInclude(ctx.comboProduct2.name);
+        expect(orderLines[2]).toInclude(ctx.testProduct2.name);
     });
 
     test("no category matches", async () => {
-        const cat = this.store.models["pos.category"].create({
+        const cat = ctx.store.models["pos.category"].create({
             id: 999,
             name: "Unmatched Category",
         });
-        this.posPrinter.product_categories_ids = [cat];
-        await this.store.ticketPrinter.printOrderChanges({ order: this.store.currentOrder });
-        expect(this.printedData.length).toBe(0);
+        ctx.posPrinter.product_categories_ids = [cat];
+        await ctx.store.ticketPrinter.printOrderChanges({ order: ctx.store.currentOrder });
+        expect(ctx.printedData.length).toBe(0);
     });
 
     test("ignores combo root category", async () => {
         // The combo root category is not taken into account for printing, only the categories of the combo items are.
-        this.posPrinter.product_categories_ids = [this.comboTemplateCat];
-        await this.store.ticketPrinter.printOrderChanges({ order: this.store.currentOrder });
-        const orderLines = this.getPrintedOrderLines();
+        ctx.posPrinter.product_categories_ids = [ctx.comboTemplateCat];
+        await ctx.store.ticketPrinter.printOrderChanges({ order: ctx.store.currentOrder });
+        const orderLines = ctx.getPrintedOrderLines();
         expect(orderLines.length).toBe(1);
-        expect(orderLines[0]).toInclude(this.testProduct2.name);
+        expect(orderLines[0]).toInclude(ctx.testProduct2.name);
     });
 });
 

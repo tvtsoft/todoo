@@ -5,7 +5,7 @@ import { useService } from "@web/core/utils/hooks";
 import { AttributeSelection } from "@pos_self_order/app/components/attribute_selection/attribute_selection";
 import { ProductInterface } from "@pos_self_order/app/components/product_interface/product_interface";
 import {
-    getProductVariantByAttributes,
+    getBestMatchingVariant,
     getAttributeValues,
     getAttributeValuesExtraPrice,
 } from "@pos_self_order/app/services/card_utils";
@@ -74,7 +74,8 @@ export class ProductPage extends Component {
         return (
             this.isProductAvailable() &&
             !this.hasMissingAttributeValues() &&
-            !this.isArchivedCombination()
+            !this.isArchivedCombination() &&
+            !this.isDeletedCombination()
         );
     }
 
@@ -92,10 +93,19 @@ export class ProductPage extends Component {
         return this.props.productTemplate._isArchivedCombination(variantAttributeValueIds);
     }
 
+    isDeletedCombination() {
+        return (
+            !this.hasMissingAttributeValues() &&
+            this.productTemplate.isDeletedCombination(
+                getAttributeValues(this.getSelectedAttributesValues(), this.selfOrder.models)
+            )
+        );
+    }
+
     getProductPrice() {
         const attributeIds = this.getSelectedAttributesValues();
 
-        const productVariant = getProductVariantByAttributes(
+        const productVariant = getBestMatchingVariant(
             this.selfOrder.models,
             this.props.productTemplate,
             attributeIds
@@ -149,7 +159,10 @@ export class ProductPage extends Component {
         );
 
         const historyState = history.state || {};
-        if (this.productTemplate.pos_optional_product_ids.length && !historyState.redirectPage) {
+        if (
+            this.selfOrder.getOptionalProducts(this.productTemplate).length &&
+            !historyState.redirectPage
+        ) {
             return this.router.navigate("optional_product", { id: this.productTemplate.id });
         }
 

@@ -34,6 +34,7 @@ import {
 
 import { CHAT_HUB_KEY } from "@mail/core/common/chat_hub_model";
 import { MENU_TABS } from "@mail/core/public_web/messaging_menu/messaging_menu_model";
+import { Record } from "@mail/model/record";
 import { click, contains, TIMEOUT } from "./mail_test_helpers_contains";
 
 import { closeStream, mailGlobal } from "@mail/utils/common/misc";
@@ -82,6 +83,9 @@ import { MailMessageLinkPreview } from "./mock_server/mock_models/mail_message_l
 import { MailMessageReaction } from "./mock_server/mock_models/mail_message_reaction";
 import { MailMessageSubtype } from "./mock_server/mock_models/mail_message_subtype";
 import { MailNotification } from "./mock_server/mock_models/mail_notification";
+import { MailPoll } from "./mock_server/mock_models/mail_poll";
+import { MailPollOption } from "./mock_server/mock_models/mail_poll_option";
+import { MailPollVote } from "./mock_server/mock_models/mail_poll_vote";
 import { MailPushDevice } from "./mock_server/mock_models/mail_push_device";
 import { MailScheduledMessage } from "./mock_server/mock_models/mail_scheduled_message";
 import { MailTemplate } from "./mock_server/mock_models/mail_template";
@@ -110,6 +114,8 @@ class SilentAudioContext extends AudioContext {
 }
 
 before(prepareRegistriesWithCleanup);
+// The records keep the store of the last test in a static
+after(() => (Record.store = undefined));
 export const registryNamesToCloneWithCleanup = [];
 registryNamesToCloneWithCleanup.push("mock_server_callbacks", "discuss.model");
 
@@ -176,6 +182,9 @@ export const mailModels = {
     MailMessageReaction,
     MailMessageSubtype,
     MailNotification,
+    MailPoll,
+    MailPollOption,
+    MailPollVote,
     MailPushDevice,
     MailScheduledMessage,
     MailTemplate,
@@ -545,9 +554,14 @@ export function createVideoStream() {
 /**
  * Mocks the browser's `navigator.mediaDevices.getUserMedia` and `navigator.mediaDevices.getDisplayMedia`
  * Also mocks the permissions API to return "granted" for camera and microphone permissions by default.
+ *
+ * @param {{ holdUserMedia?: boolean }} [options] keep each `getUserMedia` request pending until
+ *   the test resolves it; the held requests are returned instead of the streams
  */
-export function mockGetMedia() {
+export function mockGetMedia({ holdUserMedia = false } = {}) {
     const streams = [];
+    /** @type {{ audio: Object[], video: Object[] }} */
+    const requests = { audio: [], video: [] };
     // Mock permissions API to return "granted" by default.
     patch(navigator.permissions, {
         async query() {
@@ -561,15 +575,15 @@ export function mockGetMedia() {
     });
     patch(navigator.mediaDevices, {
         getUserMedia(constraints) {
-            if (constraints.audio) {
-                const audioStream = createAudioStream();
-                streams.push(audioStream);
-                return audioStream;
-            } else {
-                const videoStream = createVideoStream();
-                streams.push(videoStream);
-                return videoStream;
+            const kind = constraints.audio ? "audio" : "video";
+            const stream = kind === "audio" ? createAudioStream() : createVideoStream();
+            streams.push(stream);
+            if (!holdUserMedia) {
+                return stream;
             }
+            const request = { ...Promise.withResolvers(), stream };
+            requests[kind].push(request);
+            return request.promise.then(() => stream);
         },
         getDisplayMedia: () => {
             const videoStream = createVideoStream();
@@ -577,7 +591,7 @@ export function mockGetMedia() {
             return videoStream;
         },
     });
-    return streams;
+    return holdUserMedia ? requests : streams;
 }
 
 /**

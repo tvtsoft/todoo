@@ -1,14 +1,11 @@
-# -*- coding: utf-8 -*-
-from odoo.exceptions import UserError
-from odoo.tests import tagged, users
-from odoo import fields, Command
-from dateutil.relativedelta import relativedelta
 from itertools import product
 from unittest.mock import patch
 
-from odoo import fields, Command
+from dateutil.relativedelta import relativedelta
+
+from odoo import Command, fields
 from odoo.exceptions import UserError
-from odoo.tests import tagged, Form
+from odoo.tests import Form, tagged, users
 from odoo.tests.common import Like
 
 from odoo.addons.account.tests.common import AccountTestInvoicingWithBanksCommon
@@ -569,6 +566,33 @@ class TestAccountPaymentRegister(AccountTestInvoicingWithBanksCommon, PaymentCom
                 'currency_id': self.company_data['currency'].id,
                 'amount_currency': 1600.0,
                 'reconciled': False,
+            },
+        ])
+
+    def test_register_payment_different_type_single_batch_not_grouped_partner_bank(self):
+        """ Pay a bill (1000) and a bigger refund (1600) of the same vendor with separated payments.
+        The payment of the bill sends money to the bank account of the vendor, not to the one of the company.
+        """
+        self.bank_journal_1.bank_account_id = self.comp_bank_account1
+        self.in_invoice_1.with_context(skip_readonly_check=True).partner_bank_id = self.partner_bank_account1
+        self.in_refund_1.with_context(skip_readonly_check=True).partner_bank_id = self.comp_bank_account1
+
+        active_ids = (self.in_invoice_1 + self.in_refund_1).ids
+        payments = self.env['account.payment.register'].with_context(active_model='account.move', active_ids=active_ids).create({
+            'journal_id': self.bank_journal_1.id,
+            'group_payment': False,
+        })._create_payments()
+
+        self.assertRecordValues(payments, [
+            {
+                'memo': 'BILL/2017/01/0001',
+                'payment_type': 'outbound',
+                'partner_bank_id': self.partner_bank_account1.id,
+            },
+            {
+                'memo': 'RBILL/2017/01/0001',
+                'payment_type': 'inbound',
+                'partner_bank_id': self.comp_bank_account1.id,
             },
         ])
 
@@ -2436,3 +2460,15 @@ class TestAccountPaymentRegister(AccountTestInvoicingWithBanksCommon, PaymentCom
         ).create({})
 
         self.assertEqual(register_wizard.currency_id, self.company_data['currency'])
+
+    def test_register_payment_grouped_without_batch_payment_sequence(self):
+        self.out_invoice_1.company_id.batch_payment_sequence_id = False
+        active_ids = (self.out_invoice_1 + self.out_invoice_2).ids
+        payments = self.env['account.payment.register'].with_context(active_model='account.move', active_ids=active_ids).create({
+            'group_payment': True,
+            'currency_id': self.other_currency.id,
+            'payment_method_line_id': self.inbound_payment_method_line.id,
+        })._create_payments()
+
+        self.assertRecordValues(payments, [{'memo': Like(f'GROUP/{self.current_year}/...')}])
+        self.assertTrue(self.out_invoice_1.company_id.batch_payment_sequence_id)

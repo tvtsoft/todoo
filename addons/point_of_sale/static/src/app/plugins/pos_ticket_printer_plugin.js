@@ -69,11 +69,11 @@ export class PosTicketPrinterPlugin extends Plugin {
     }
 
     get receiptPrinters() {
-        return this.config.receipt_printer_ids || [];
+        return this.config?.receipt_printer_ids || [];
     }
 
     get preparationPrinters() {
-        return this.config.preparation_printer_ids || [];
+        return this.config?.preparation_printer_ids || [];
     }
 
     get hasReceiptPrinters() {
@@ -85,7 +85,7 @@ export class PosTicketPrinterPlugin extends Plugin {
     }
 
     get printerStorageKey() {
-        return `pos_default_printer_id_${this.config.id}_${odoo.info?.db}`;
+        return `pos_default_printer_id_${this.config?.id}_${odoo.info?.db}`;
     }
 
     getGenerator() {
@@ -144,12 +144,13 @@ export class PosTicketPrinterPlugin extends Plugin {
     }
 
     async print({ printer, iframe, image = null }) {
-        const finalImage =
-            image ||
-            (this.setIframeSizeFromPrinter(iframe, printer) && (await this.generateImage(iframe)));
         let status;
         try {
-            status = await printer._instance.print(finalImage);
+            if (!image) {
+                await this.setIframeSizeFromPrinter(iframe, printer);
+                image = await this.generateImage(iframe);
+            }
+            status = await printer._instance.print(image);
         } catch {
             status = {
                 successful: false,
@@ -287,9 +288,11 @@ export class PosTicketPrinterPlugin extends Plugin {
         order,
         formattedAmount,
         webFallback = true,
+        extraData = {},
     }) {
         const generator = this.getGenerator({ models: this.data.models, order });
         const data = generator.generateCashMoveData({ reason, translatedType, formattedAmount });
+        data.extra_data = { ...data.extra_data, ...extraData };
         const iframe = await this.generateIframe("point_of_sale.pos_cash_move_receipt", data);
         return await this.printWithFallback({ iframe, webFallback });
     }
@@ -380,7 +383,7 @@ export class PosTicketPrinterPlugin extends Plugin {
                 }
             }
 
-            if (isPrinted && orderChanges) {
+            if (isPrinted && orderChanges && !opts.prepOrderLines) {
                 order.pushLastPrints(orderChanges);
             }
         }
@@ -543,6 +546,9 @@ export class PosTicketPrinterPlugin extends Plugin {
                 "generateIframe",
                 "Timeout while waiting for images to load in the receipt."
             );
+        }
+        for (const img of iframe.contentDocument.images) {
+            img.decoding = "sync";
         }
         return iframe;
     }

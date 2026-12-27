@@ -74,10 +74,10 @@ class SaleOrder(models.Model):
     @api.depends("order_line")
     def _compute_website_order_line(self):
         # group saler.order.line to prefetch all in one query
-        order_lines = self.env["sale.order.line"].search_fetch([("order_id", "in", self.ids)])
+        lines_by_order = self.env["sale.order.line"].search_fetch([("order_id", "in", self.ids)]).grouped('order_id')
         for order in self:
-            order.website_order_line = order_lines.filtered(
-                lambda sol: sol.order_id == order and sol._show_line_in_cart()
+            order.website_order_line = lines_by_order.get(order, self.env["sale.order.line"]).filtered(
+                lambda sol: sol._show_line_in_cart()
             )
 
     @api.depends("order_line.price_total", "order_line.price_subtotal")
@@ -389,9 +389,9 @@ class SaleOrder(models.Model):
             "tax": self.amount_tax,
         }
 
-        delivery_line = self.order_line.filtered("is_delivery")
-        if delivery_line:
-            tracking_dict["shipping"] = delivery_line.price_subtotal
+        delivery_lines = self.order_line.filtered("is_delivery")
+        if delivery_lines:
+            tracking_dict["shipping"] = sum(delivery_lines.mapped("price_subtotal"))
 
         has_previous = bool(
             self
@@ -504,7 +504,7 @@ class SaleOrder(models.Model):
             # we need to recompute the prices to match the new pricelist if it changed
             self._recompute_prices()
 
-            self.env.website.sudo().pricelist_id = self.pricelist_id
+            self.env.website._set_current_pricelist(self.pricelist_id)
 
         if self.carrier_id and "partner_shipping_id" in fnames and self._has_deliverable_products():
             # Update the delivery method on shipping address change.
@@ -1383,7 +1383,7 @@ class SaleOrder(models.Model):
         """Whether the commitment date is still up to date with the carrier constraints."""
         self.ensure_one()
         allowed_commitment_dates = (
-            self.commitment_date and self.carrier_id._get_estimate_delivery_days()
+            self.commitment_date and self.carrier_id and self.carrier_id._get_estimate_delivery_days()
         ) or []
         if (
             not allowed_commitment_dates  # No allowed date means any date is acceptable.

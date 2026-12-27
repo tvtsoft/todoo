@@ -20,6 +20,16 @@ export class SanitizePlugin extends Plugin {
             throw new Error("DOMPurify is not available");
         }
         this.DOMPurify = DOMPurify(this.window);
+        this.DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
+            if (
+                data.attrName === "name" &&
+                ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(node.tagName) &&
+                node.closest("form") &&
+                node.closest(".s_website_form")
+            ) {
+                data.forceKeepAttr = true;
+            }
+        });
     }
     /**
      * Sanitizes in place an html element. Current implementation uses the
@@ -37,6 +47,11 @@ export class SanitizePlugin extends Plugin {
             ADD_TAGS: ["#document-fragment", "fake-el", "t"],
             ADD_ATTR: ["contenteditable", "t-field", "t-out", "t-esc"],
             ...config,
+            FORBID_ATTR: [
+                ...(config.FORBID_ATTR || []),
+                "data-tooltip-template",
+                "data-tooltip-info",
+            ],
         });
         for (const cb of this.getResource("after_sanitize_processors")) {
             elem = cb(elem);

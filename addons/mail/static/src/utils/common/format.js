@@ -513,7 +513,8 @@ export function inlineElement(element) {
 
     /** @param {HTMLElement} [node] */
     const isBlock = (node) =>
-        node?.nodeType === Node.ELEMENT_NODE && ["DIV", "P"].includes(node?.tagName);
+        node?.nodeType === Node.ELEMENT_NODE &&
+        ["DIV", "LI", "OL", "P", "UL"].includes(node?.tagName);
 
     /**
      * @param {HTMLElement} parent
@@ -646,7 +647,7 @@ export const EMOJI_REGEX = new RegExp(
  * @returns {Element} the same element
  */
 export function decorateEmojis(element) {
-    if (!emojiLoader.loaded) {
+    if (!emojiLoader.loaded || element.textContent.search(EMOJI_REGEX) === -1) {
         return element;
     }
     const nodes = element.ownerDocument.evaluate(
@@ -658,6 +659,9 @@ export function decorateEmojis(element) {
     );
     for (let i = 0; i < nodes.snapshotLength; i++) {
         const node = nodes.snapshotItem(i);
+        if (node.textContent.search(EMOJI_REGEX) === -1) {
+            continue;
+        }
         const span = document.createElement("span");
         setElementContent(
             span,

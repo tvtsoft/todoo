@@ -115,7 +115,7 @@ export class ProductConfiguratorPopup extends Component {
         this.state = proxy({
             attributes:
                 this.props.line?.selectedAttributes ||
-                this.props.productTemplate.attribute_line_ids.reduce((acc, attribute) => {
+                this.attributes.reduce((acc, attribute) => {
                     acc[attribute.id] = {
                         selected: [],
                         custom_value: "",
@@ -130,32 +130,20 @@ export class ProductConfiguratorPopup extends Component {
     }
 
     get attributes() {
-        return this.props.productTemplate.attribute_line_ids;
+        // Archived lines are loaded along with the archived variants still using them
+        return this.props.productTemplate.attribute_line_ids.filter(
+            (line) => line.active !== false
+        );
     }
 
     get selectedValues() {
-        return this.props.productTemplate.attribute_line_ids
+        return this.attributes
             .map((attrLine) => this.state.attributes[attrLine.id]?.selected || [])
             .flat();
     }
 
     get product() {
-        let product = null;
-        const hasVariants = this.attributes.some(
-            (line) => line.attribute_id.create_variant !== "no_variant"
-        );
-
-        if (hasVariants) {
-            const selectedAttributeValuesIds = this.selectedValues.map(({ id }) => id);
-            product = this.props.productTemplate.product_variant_ids.find(
-                (product) =>
-                    product.product_template_variant_value_ids?.length > 0 &&
-                    product.product_template_variant_value_ids.every(({ id }) =>
-                        selectedAttributeValuesIds.includes(id)
-                    )
-            );
-        }
-        return product;
+        return this.props.productTemplate.getVariantForCombination(this.selectedValues);
     }
 
     initAttributes() {
@@ -254,6 +242,10 @@ export class ProductConfiguratorPopup extends Component {
         );
     }
 
+    isDeletedCombination() {
+        return this.props.productTemplate.isDeletedCombination(this.selectedValues);
+    }
+
     isValidCombination() {
         return !this.selectedValues.some((value) =>
             this.pos.doHaveConflictWith(value, this.selectedValues)
@@ -330,11 +322,9 @@ export class ProductConfiguratorPopup extends Component {
 
     get validAttributeLineIds() {
         if (this.props.hideAlwaysVariants) {
-            return this.props.productTemplate.attribute_line_ids.filter(
-                (line) => line.attribute_id.create_variant !== "always"
-            );
+            return this.attributes.filter((line) => line.attribute_id.create_variant !== "always");
         } else {
-            return this.props.productTemplate.attribute_line_ids;
+            return this.attributes;
         }
     }
 }

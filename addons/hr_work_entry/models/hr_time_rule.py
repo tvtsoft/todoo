@@ -73,6 +73,24 @@ def _trim_hours_from_start(intervals, hours):
     return result
 
 
+def _trim_hours_from_end(intervals, hours):
+    """Remove `hours` worth of time from the end of an interval list."""
+    remaining = hours
+    result = []
+    for s, e, r in reversed(intervals):
+        if remaining <= 0:
+            result.append((s, e, r))
+            continue
+        slot = (e - s).total_seconds() / 3600
+        if slot <= remaining:
+            remaining -= slot
+        else:
+            result.append((s, e - timedelta(hours=remaining), r))
+            remaining = 0
+    result.reverse()
+    return result
+
+
 def _to_utc(dt, tz):
     """Convert a naive local datetime to a naive UTC datetime."""
     return dt.replace(tzinfo=tz).astimezone(UTC).replace(tzinfo=None)
@@ -298,8 +316,9 @@ class HrTimeRule(models.Model):
                 rule.country_id = rule.company_id.country_id
 
     @api.depends('country_id', 'company_id')
+    @api.depends_context('company')
     def _compute_country_work_entry_type_ids(self):
-        rule_country = {rule: rule.country_id or rule.company_id.country_id for rule in self}
+        rule_country = {rule: rule.country_id or rule.company_id.country_id or self.env.company.country_id for rule in self}
         all_country_ids = list({c.id for c in rule_country.values() if c})
 
         # which of those countries actually have localized WETs
@@ -472,13 +491,14 @@ class HrTimeRule(models.Model):
                 sched_cal = schedule_calendar or version.resource_calendar_id
                 leave_cal = version.resource_calendar_id
 
-                key = (sched_cal.id, tz, p_dt_start, p_dt_end)
+                company = version.company_id
+                key = (sched_cal.id, company.id, tz, p_dt_start, p_dt_end)
                 if key not in sched_cache:
                     tz_empty = {tz: empty_resource}
                     att_batch = sched_cal._attendance_intervals_batch(p_dt_start, p_dt_end, resources_per_tz=tz_empty)
                     ph_batch = sched_cal._leave_intervals_batch(
                         p_dt_start, p_dt_end, resources_per_tz=tz_empty,
-                        domain=[('resource_id', '=', False)],
+                        domain=[('resource_id', '=', False), ('company_id', 'in', (company.id, False))],
                     )
                     sched_cache[key] = (
                         _naivify(att_batch.get(False, [])),
@@ -640,6 +660,18 @@ class HrTimeRule(models.Model):
         self.ensure_one()
         return frozenset()
 
+    def _get_period(self, day):
+        """Return the first and last days of the rule's period holding ``day``.
+
+        :param date day: a day in the employee's timezone
+        :rtype: tuple(date, date)
+        """
+        self.ensure_one()
+        if self.quantity_period != 'week':
+            return day, day
+        first_day = day - timedelta(days=(day.weekday() - int(self.week_start or '0')) % 7)
+        return first_day, first_day + timedelta(days=6)
+
     def _get_source_annotation_vals(self, accumulated_pp=frozenset()):
         """Return extra values written on a source record reused as the first output.
 
@@ -686,9 +718,12 @@ class HrTimeRule(models.Model):
           (``_get_time_rule_output_vals``) and the uncovered parts of the source a remainder
           record keeping the source type (``_get_time_rule_remainder_vals``). Rules without
           output type only annotate the source (:meth:`_get_source_annotation_vals`).
-        - Deficit: per period, only the lowest sequence rule is kept; the missing hours are
-          placed as new output records in the free slots after the deficit start (not
-          covered by other records of the model), minus what earlier runs already created.
+        - Deficit: per period, only the lowest sequence rule is kept. The hours of the deficit
+          that no output of the rule covers are placed as new output records in the free slots
+          from their start (not covered by other records of the model), each slot once.
+          The outputs of earlier runs of the rule are credited again for the hours of the
+          deficit they cover, first those they overlap, and are marked for a review
+          (``_mark_time_rule_outputs_stale``) when they cover more than the deficit.
 
         :param dict excess: ``{employee: {source: [_Iv]}}``
         :param dict deficit: ``{employee: {source: [(start, stop, rule)]}}``
@@ -714,38 +749,68 @@ class HrTimeRule(models.Model):
             tz = ZoneInfo(employee._get_tz())
             for source, intervals in by_source.items():
                 all_source_ids.add(source.id)
+                start_field, end_field = source._time_rule_span_start_field, source._time_rule_span_end_field
                 # group by period, pick the lowest-sequence rule per period
                 by_period = defaultdict(list)
                 for iv_start, iv_end, rule in intervals:
-                    if not rule.work_entry_type_id or iv_end <= iv_start:
+                    if iv_end <= iv_start:
                         continue
-                    if rule.quantity_period == 'week':
-                        ws = int(rule.week_start or '0')
-                        days_to_end = ((ws - 1) % 7 - iv_start.weekday()) % 7
-                        period_key = iv_start.date() + timedelta(days=days_to_end)
-                    else:
-                        period_key = iv_start.date()
-                    by_period[period_key].append((iv_start, iv_end, rule))
-                for period_key, period_ivs in by_period.items():
-                    winning_rule = min(period_ivs, key=lambda t: t[2].sequence)[2]
-                    period_end_date = period_key + timedelta(1)
-                    period_end = _to_utc(datetime.combine(period_end_date, time.min), tz)
-                    for iv_start, iv_end, rule in period_ivs:
-                        if rule != winning_rule:
-                            continue
-                        pp = rule._get_pp_frozenset()
-                        df = _to_utc(iv_start, tz)
-                        deficit_hours = (iv_end - iv_start).total_seconds() / 3600
-                        occupied = source._get_time_rule_deficit_occupied(employee.id, df, period_end)
-                        already_covered = source._get_time_rule_deficit_already_covered(rule, df, period_end)
-                        remaining = max(0.0, deficit_hours - already_covered)
-                        for slot_s, slot_e, _ in Intervals([(df, period_end, dummy)]) - occupied:
+                    by_period[rule._get_period(iv_start.date())].append((iv_start, iv_end, rule))
+                for (first_day, last_day), period_ivs in by_period.items():
+                    rule = min(period_ivs, key=lambda t: t[2].sequence)[2]
+                    rule_ivs = sorted((iv_start, iv_end) for iv_start, iv_end, iv_rule in period_ivs if iv_rule == rule)
+                    if not rule.work_entry_type_id:
+                        for iv_start, iv_end in rule_ivs:
+                            deficit_hours = (iv_end - iv_start).total_seconds() / 3600
+                            deficit_alloc.append([employee, rule, deficit_hours, source, source])
+                        continue
+                    period_start = _to_utc(datetime.combine(first_day, time.min), tz)
+                    period_end = _to_utc(datetime.combine(last_day + timedelta(1), time.min), tz)
+                    period = Intervals([(period_start, period_end, dummy)])
+                    deficit_iv = Intervals([
+                        (_to_utc(iv_start, tz), _to_utc(iv_end, tz), dummy) for iv_start, iv_end in rule_ivs
+                    ])
+                    deficit_hours = sum_intervals(deficit_iv)
+
+                    # the outputs of earlier runs cover the deficit, each hour once. An output
+                    # inside the deficit covers its own hours. The others, placed later because
+                    # the deficit was occupied, cover the first hours still missing.
+                    outputs = source._get_time_rule_deficit_outputs(rule, period_start, period_end)
+                    output_ivs = {
+                        output: period & Intervals([(output[start_field], output[end_field], dummy)])
+                        for output in outputs
+                    }
+                    covered_iv = Intervals([iv for ivs in output_ivs.values() for iv in ivs])
+                    covered = sum_intervals(covered_iv)
+                    covered_inside = sum_intervals(covered_iv & deficit_iv)
+                    if covered - deficit_hours > 1e-6:
+                        outputs._mark_time_rule_outputs_stale()
+
+                    # their credits were reversed with those of the sources, so they are credited
+                    # again, first for the hours of the deficit they overlap
+                    covered_elsewhere = min(deficit_hours, covered) - covered_inside
+                    for output, ivs in output_ivs.items():
+                        inside = sum_intervals(ivs & deficit_iv)
+                        elsewhere = max(0.0, min(covered_elsewhere, sum_intervals(ivs) - inside))
+                        covered_elsewhere -= elsewhere
+                        if inside + elsewhere > 1e-6:
+                            deficit_alloc.append([employee, rule, inside + elsewhere, source, output])
+
+                    missing = _trim_hours_from_start(list(deficit_iv - covered_iv), covered - covered_inside)
+                    if not missing:
+                        continue
+                    pp = rule._get_pp_frozenset()
+                    first_start = missing[0][0]
+                    occupied = source._get_time_rule_deficit_occupied(employee.id, first_start, period_end)
+                    free = Intervals([(first_start, period_end, dummy)]) - occupied
+                    for missing_start, missing_end, _ in missing:
+                        remaining = (missing_end - missing_start).total_seconds() / 3600
+                        for slot_s, slot_e, _ in free & Intervals([(missing_start, period_end, dummy)]):
                             if remaining <= 1e-6:
                                 break
+                            slot_e = min(slot_e, slot_s + timedelta(hours=remaining))
                             slot_hours = (slot_e - slot_s).total_seconds() / 3600
-                            if slot_hours > remaining:
-                                slot_e = slot_s + timedelta(hours=remaining)
-                                slot_hours = remaining
+                            free -= Intervals([(slot_s, slot_e, dummy)])
                             # log against the output record (resolved after create())
                             # so deleting the output precisely reverses its own allocation effect
                             pending_deficit_log_sources.append((len(deficit_alloc), len(create_vals)))
@@ -760,10 +825,12 @@ class HrTimeRule(models.Model):
 
                 # credit displaced rules (acc) that had their classification overwritten.
                 # they produced no output record but still earn allocation for the hours they claimed.
+                acc_credits = []  # (alloc index, interval), logged on the output holding the interval
                 for iv in intervals:
                     if iv.end > iv.start:
                         hours = (iv.end - iv.start).total_seconds() / 3600
                         for prev_rule in iv.acc:
+                            acc_credits.append((len(excess_alloc), iv))
                             excess_alloc.append([employee, prev_rule, hours, source, source])
 
                 output_intervals = self._resolve_output_intervals(intervals)
@@ -818,7 +885,6 @@ class HrTimeRule(models.Model):
                     first_end_utc = _to_utc(first.end, tz)
                     extra_vals = first.rule._get_source_annotation_vals(accumulated_pp=first.pp)
                     # source record is repurposed as the first output; all remainder segments need new records
-                    rem_offset = 0
                     # remainder: time between/after outputs that reverts to the original work type
                     remainder_secs = sum(
                         _utc_seconds(seg_s, seg_e, tz)
@@ -867,8 +933,8 @@ class HrTimeRule(models.Model):
                     subsequent = output_intervals[1:]
                 else:
                     min_out_start_local = min(iv.start for iv in output_intervals)
-                    # source record is repurposed as the first remainder
-                    rem_offset = 1
+                    # source record is cut at the first output: it keeps all the remainder
+                    # segments before it (several when absences are clipped to the schedule)
                     # eligible pool: all remainder segments + output slices
                     # that keep the original type/pp
                     break_pool_secs = sum(
@@ -889,7 +955,9 @@ class HrTimeRule(models.Model):
                     source.sudo().with_context(**source._time_rule_write_ctx).write(write_vals)
                     subsequent = output_intervals
 
-                for seg_s, seg_e, _ in remainder_segments[rem_offset:]:
+                for seg_s, seg_e, _ in remainder_segments:
+                    if _to_utc(seg_e, tz) <= min_out_start_utc:
+                        continue
                     # snap a start that lands on the end-of-day boundary to midnight
                     if seg_s.time() == time.max:
                         seg_s = datetime.combine(seg_s.date() + timedelta(1), time.min)
@@ -906,6 +974,11 @@ class HrTimeRule(models.Model):
                     iv_end_utc = _to_utc(iv.end, tz)
                     # new output record being created; log_source resolved to it after create()
                     pending_log_sources.append((len(excess_alloc), len(create_vals)))
+                    # the credits of the rules it displaced go on it too, so the source keeps only its own
+                    pending_log_sources.extend(
+                        (alloc_idx, len(create_vals)) for alloc_idx, acc_iv in acc_credits
+                        if iv.start <= acc_iv.start and acc_iv.end <= iv.end
+                    )
                     iv_gets_break = not break_pool_secs or (iv.wet == src_wet and iv.pp == src_pp)
                     vals = source._get_time_rule_output_vals(iv.rule, iv_start_utc, iv_end_utc, iv.pp)
                     if iv_gets_break and src_break_h and break_span_secs:
@@ -999,7 +1072,22 @@ class HrTimeRule(models.Model):
                 intervals_by_source.keys(),
                 key=lambda r: max(e for _, e, _ in intervals_by_source[r]),
             )
-            if self.calendar_source:
+            dummy = self.env['resource.calendar']
+            sched_cal = next((att.calendar_id for _s, _e, att in schedule), dummy)
+            if self.calendar_source and sched_cal._is_duration_based() and total_worked:
+                # place deficit after checkout, or before checkin if the day is too short
+                last_end = max(e for _s, e, _ in total_worked)
+                first_start = min(s for s, _e, _ in total_worked)
+                after_slot = Intervals([(last_end, stop, dummy)]) - total_worked
+                if sum_intervals(after_slot) >= deficit_amount:
+                    gap = _trim_hours_from_end(list(after_slot), sum_intervals(after_slot) - deficit_amount)
+                else:
+                    before_slot = Intervals([(start, first_start, dummy)]) - total_worked
+                    gap = list(before_slot)
+                    trim = sum_intervals(before_slot) - deficit_amount
+                    if trim > 0:
+                        gap = _trim_hours_from_start(gap, trim)
+            elif self.calendar_source:
                 gap = list((schedule & period_window) - total_worked)
                 extra_outside = sum_intervals(total_worked) - sum_intervals(total_worked & schedule & period_window)
                 if extra_outside > 0:
@@ -1009,21 +1097,15 @@ class HrTimeRule(models.Model):
                     absence_hours = sum((e - s).total_seconds() / 3600 for s, e, _ in gap)
                     break_deficit = deficit_amount - absence_hours
                     if break_deficit > 1e-6:
-                        dummy = self.env['resource.calendar']
                         gap.append((stop - timedelta(hours=break_deficit), stop, dummy))
-                return {}, {last_source: [(s, e, self) for s, e, _ in gap]}
             else:
-                # when schedule data is available, clip the gap to actual working-time
-                # slots so the deficit output lands within calendar hours, mirroring the
-                # calendar_source branch.  falls back to the full period window for
-                # fully-flexible employees who have no schedule.
                 available = schedule if schedule else period_window
                 gap_iv = available - total_worked
                 gap = list(gap_iv)
                 trim = sum_intervals(gap_iv) - deficit_amount
                 if trim > 0:
                     gap = _trim_hours_from_start(gap, trim)
-                return {}, {last_source: [(s, e, self) for s, e, _ in gap]}
+            return {}, {last_source: [(s, e, self) for s, e, _ in gap]}
 
         tolerance = self.employer_tolerance
         if float_compare(excess_amount, tolerance, 5) != 1:
@@ -1173,28 +1255,15 @@ class HrTimeRule(models.Model):
                     - work_intervals['public_leave'][employee]
                 )
                 fully_flex = work_intervals['fully_flexible'][employee]
-                period = rule.quantity_period or 'day'
 
                 by_period = defaultdict(list)
                 for iv in inside:
-                    day = iv.start.date()
-                    if period == 'week':
-                        week_start_int = int(rule.week_start or '0')
-                        end_weekday = (week_start_int - 1) % 7
-                        days_to_end = (end_weekday - day.weekday()) % 7
-                        period_key = day + relativedelta(days=days_to_end)
-                    else:
-                        period_key = day
-                    by_period[period_key].append((iv.start, iv.end, iv.source))
+                    by_period[rule._get_period(iv.start.date())].append((iv.start, iv.end, iv.source))
 
                 all_excess = defaultdict(list)
-                for period_date, period_items in sorted(by_period.items()):
-                    period_stop = datetime.combine(period_date, datetime.max.time())
-                    period_start = (
-                        datetime.combine(period_date, datetime.min.time()) - relativedelta(days=6)
-                        if period == 'week' else
-                        datetime.combine(period_date, datetime.min.time())
-                    )
+                for (first_day, last_day), period_items in sorted(by_period.items()):
+                    period_start = datetime.combine(first_day, datetime.min.time())
+                    period_stop = datetime.combine(last_day, datetime.max.time())
                     period_window_iv = Intervals([(period_start, period_stop, self.env['resource.calendar'])])
                     if rule.calendar_source == 'employee' and not (period_window_iv - fully_flex):
                         continue

@@ -72,7 +72,6 @@ DEFAULT_BLOCKED_THIRD_PARTY_DOMAINS = '\n'.join([  # noqa: FLY002
     'facebook.com', 'facebook.net', 'fb.com', 'fb.me', 'fb.watch',
     'tiktok.com',
     'x.com', 'twitter.com', 't.co',
-    'googletagmanager.com', 'google-analytics.com',
     # List from https://www.google.com/supported_domains
     'google.com', 'google.ad', 'google.ae', 'google.com.af', 'google.com.ag', 'google.al',
     'google.am', 'google.co.ao', 'google.com.ar', 'google.as', 'google.at', 'google.com.au',
@@ -229,7 +228,7 @@ class Website(models.CachedModel):
 
     def _compute_menu(self):
         # prefetch all accessible menus at once
-        all_menus = self.env['website.menu'].search_fetch(Domain('website_id', 'in', self.ids + [False]))
+        all_menus = self.env['website.menu'].search_fetch(Domain('website_id', 'in', self.ids))
 
         # use field parent_id (1 query) to determine field child_id (2 queries by level)
         children = dict.fromkeys(all_menus, ())
@@ -241,15 +240,6 @@ class Website(models.CachedModel):
 
         for website in self:
             menus = all_menus.filtered(lambda m: m.website_id == website)
-
-            # add the child menu without contained into menu with a website
-            for menu in all_menus.filtered(lambda m: not m.website_id):
-                parent = menu.parent_id
-                while parent:
-                    if parent.website_id == website:
-                        menus += menu
-                        break
-                    parent = parent.parent_id
 
             # prefetch every website.page and ir.ui.view at once
             menus.mapped('is_visible')
@@ -298,6 +288,12 @@ class Website(models.CachedModel):
             lambda menu: re.search(r"[/](([^/=?&]+-)?[0-9]+)([/]|$)", menu.url) or menu.sudo().group_ids
         ))
 
+    @api.model
+    def name_create(self, name):
+        if 'import_file' in self.env.context:
+            raise ValueError("Websites cannot be created from an import file.")
+        return super().name_create(name)
+
     @api.model_create_multi
     def create(self, vals_list):
         for vals in vals_list:
@@ -336,32 +332,38 @@ class Website(models.CachedModel):
                 company = self.env['res.company'].browse(values['company_id'])
                 super(Website, public_user_to_change_websites).write(dict(values, user_id=company and company._get_public_user().id))
 
-        default_policy_page_to_unlink = self.env['website.page']
+        default_policy_pages_to_unlink = self.env['website.page']
+        websites_to_write = self - public_user_to_change_websites
+        result = True
         if 'cookies_bar' in values or ('cookie_policy_id' in values and not values['cookie_policy_id']):
-            default_policy_page = self.env['website.page'].search([
-                ('website_id', '=', self.id),
+            default_policy_pages = self.env['website.page'].search([
+                ('website_id', 'in', self.ids),
                 ('url', '=', '/cookie-policy'),
             ])
-            if not values.get('cookies_bar', self.cookies_bar):
-                default_policy_page_to_unlink = default_policy_page
-                values['cookie_policy_id'] = False
-            elif not values.get('cookie_policy_id', self.cookie_policy_id):
-                cookies_view = self.env.ref('website.cookie_policy', raise_if_not_found=False)
-                if cookies_view:
-                    cookies_view.with_context(website_id=self.id).write({'website_id': self.id})
-                    specific_cook_view = self.with_context(website_id=self.id).viewref('website.cookie_policy')
-                    if not default_policy_page:
-                        default_policy_page = self.env['website.page'].create({
-                            'is_published': True,
-                            'website_indexed': False,
-                            'url': '/cookie-policy',
-                            'website_id': self.id,
-                            'view_id': specific_cook_view.id,
-                        })
-                    values["cookie_policy_id"] = default_policy_page
+            for website in self:
+                default_policy_page = default_policy_pages.filtered(lambda page: page.website_id == website)
+                if not values.get('cookies_bar', website.cookies_bar):
+                    default_policy_pages_to_unlink |= default_policy_page
+                    values['cookie_policy_id'] = False
+                elif not values.get('cookie_policy_id', website.cookie_policy_id):
+                    cookies_view = self.env.ref('website.cookie_policy', raise_if_not_found=False)
+                    if cookies_view:
+                        cookies_view.with_context(website_id=website.id).write({'website_id': website.id})
+                        specific_cook_view = website.with_context(website_id=website.id).viewref('website.cookie_policy')
+                        if not default_policy_page:
+                            default_policy_page = self.env['website.page'].create({
+                                'is_published': True,
+                                'website_indexed': False,
+                                'url': '/cookie-policy',
+                                'website_id': website.id,
+                                'view_id': specific_cook_view.id,
+                            })
+                        super(Website, website).write({**values, 'cookie_policy_id': default_policy_page.id})
+                        websites_to_write -= website
 
-        result = super(Website, self - public_user_to_change_websites).write(values)
-        default_policy_page_to_unlink.unlink()
+        if websites_to_write:
+            result = super(Website, websites_to_write).write(values)
+        default_policy_pages_to_unlink.unlink()
 
         if 'logo' in values:
             self._ensure_logo_media_attachment()
@@ -1567,7 +1569,10 @@ class Website(models.CachedModel):
             domains = []
             for url, website_domain in search_criteria:
                 domains.append(Domain.AND([
-                    [(field_name, 'ilike', f'href=%{url}')],
+                    Domain.OR([
+                        [(field_name, 'ilike', f'href=%{url}')],
+                        [(field_name, 'ilike', f'data-success-page=%{url}')],
+                    ]),
                     website_domain if hasattr(Model, 'website_id') else [],
                 ]))
 
@@ -2530,14 +2535,21 @@ class Website(models.CachedModel):
                         rel_table = direct_field.relation
                         rel_joinkey = direct_field.column2
                 subqueries.append(get_similarity_subquery(comodel, comodel_similarity_fields, id_column, rel_table, rel_joinkey))
+            # Rank only the records eligible for the provider domain, before the
+            # similarity LIMIT. The eligible ids are a sub-select (not fetched)
+            # to keep the domain's joins/aliases out of the similarity query.
             query = SQL("""
                 SELECT id,
                     MAX(similarity) as _best_similarity
-                FROM (%s) sub
+                FROM (%(subqueries)s) sub
+                WHERE id IN %(eligible_ids)s
                 GROUP BY id
                 ORDER BY _best_similarity DESC
                 LIMIT 1000
-            """, SQL("\nUNION ALL\n").join(subqueries))  # UNION ALL allows to hit GIST indexes in subplans.
+            """,
+                subqueries=SQL("\nUNION ALL\n").join(subqueries),  # UNION ALL allows to hit GIST indexes in subplans.
+                eligible_ids=model._search(domain).subselect(),
+            )
             ids = {row[0] for row in self.env.execute_query(query)}
             domain = Domain.AND([domain, Domain([('id', 'in', list(ids))])])
             records = model.search_read(domain, direct_fields, limit=limit)

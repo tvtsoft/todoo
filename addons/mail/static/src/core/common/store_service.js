@@ -9,7 +9,7 @@ import { cookie } from "@web/core/browser/cookie";
 import { isMobileOS } from "@web/core/browser/feature_detection";
 import { DebugModePlugin } from "@web/core/debug_mode_plugin";
 import { _t } from "@web/core/l10n/translation";
-import { rpc } from "@web/core/network/rpc";
+import { rpc, RPCError } from "@web/core/network/rpc";
 import { registry } from "@web/core/registry";
 import { user } from "@web/core/user";
 import { Mutex } from "@web/core/utils/concurrency";
@@ -285,7 +285,8 @@ export class Store extends BaseStore {
                 const isMessageSeen =
                     model === "discuss.channel"
                         ? thread?.channel?.self_member_id?.seen_message_id?.id >= message_id
-                        : thread?.messages.some((m) => m.id === message_id);
+                        : thread?.messages.some((m) => m.id === message_id) ||
+                          this["mail.message"].get(message_id)?.needaction === false;
                 if (
                     this.self_user?.im_status === "busy" ||
                     (isTabFocused && thread?.channel?.isDisplayed) ||
@@ -681,11 +682,11 @@ export class Store extends BaseStore {
                 if (!isCcEnabled && recipient.recipient_type === "cc") {
                     continue;
                 }
-                if (recipient.persona) {
+                if (recipient.partner_id) {
                     if (recipient.recipient_type === "cc") {
-                        postData.partner_cc_ids.push(recipient.persona.id);
+                        postData.partner_cc_ids.push(recipient.partner_id);
                     } else {
-                        postData.partner_ids.push(recipient.persona.id);
+                        postData.partner_ids.push(recipient.partner_id);
                     }
                 } else {
                     if (recipient.recipient_type === "cc") {
@@ -769,13 +770,32 @@ export class Store extends BaseStore {
         const stored = attachments.filter(({ id }) => id > 0);
         let keptIds = [];
         if (stored.length) {
-            const { kept_attachment_ids } = await rpc("/mail/attachment/delete", {
-                access_token_by_attachment_id: Object.fromEntries(
-                    stored.map(({ id, ownership_token }) => [id, ownership_token ?? null])
-                ),
-                keep_on_messages: keepOnMessages,
-            });
-            keptIds = kept_attachment_ids;
+            try {
+                const { kept_attachment_ids } = await rpc("/mail/attachment/delete", {
+                    access_token_by_attachment_id: Object.fromEntries(
+                        stored.map(({ id, ownership_token }) => [id, ownership_token ?? null])
+                    ),
+                    keep_on_messages: keepOnMessages,
+                });
+                keptIds = kept_attachment_ids;
+            } catch (error) {
+                if (
+                    error instanceof RPCError &&
+                    error.exceptionName === "werkzeug.exceptions.NotFound"
+                ) {
+                    this.env.services.notification.add(_t("Attachment not found"), {
+                        type: "danger",
+                    });
+                    // The server notifies the missing ones on the bus, which pages like portal
+                    // don't start, so a single attachment (the missing one) is removed here.
+                    // With several, the client can't tell which are missing: the bus removes them.
+                    if (stored.length > 1) {
+                        return;
+                    }
+                } else {
+                    throw error;
+                }
+            }
         }
         for (const attachment of attachments) {
             if (keptIds.includes(attachment.id)) {
@@ -829,7 +849,7 @@ export class Store extends BaseStore {
      * @param {string|undefined} search_filter
      */
     async searchMessagesInThread(searchTerm, thread, before, search_filter) {
-        const { count, messages } = await this.fetchStoreData(
+        const { messages } = await this.fetchStoreData(
             thread.getFetchRoute(),
             {
                 ...thread.getFetchParams(),
@@ -837,14 +857,15 @@ export class Store extends BaseStore {
                     search_filter,
                     search_term: searchTerm,
                     before,
+                    // one extra message to know whether there are more results
+                    limit: this.FETCH_LIMIT + 1,
                 },
             },
             { requestData: true }
         );
         return {
-            count,
-            loadMore: messages.length === this.FETCH_LIMIT,
-            messages,
+            loadMore: messages.length > this.FETCH_LIMIT,
+            messages: messages.slice(0, this.FETCH_LIMIT),
         };
     }
 }

@@ -50,7 +50,8 @@ class StockMove(models.Model):
     def _compute_description_picking(self):
         super()._compute_description_picking()
         for move in self:
-            if move.purchase_line_id and not move.description_picking_manual:
+            # A dropship delivery slip is read by the end customer: no vendor data on it.
+            if move.purchase_line_id and not move.description_picking_manual and not move._is_dropshipped():
                 current_description = move.description_picking
                 seller = move.purchase_line_id.sudo().selected_seller_id
                 vendor_reference = f'[{seller.product_code}]' if seller.product_code else ''
@@ -121,7 +122,7 @@ class StockMove(models.Model):
 
     def _clean_merged(self):
         super(StockMove, self)._clean_merged()
-        self.write({'created_purchase_line_ids': [Command.clear()]})
+        self.sudo().write({'created_purchase_line_ids': [Command.clear()]})
 
     def _get_upstream_documents_and_responsibles(self, visited):
         created_pl = self.created_purchase_line_ids.filtered(lambda cpl: cpl.state != 'cancel' and (cpl.state != 'draft' or self.env.context.get('include_draft_documents')))
@@ -264,8 +265,7 @@ class StockMove(models.Model):
         if not self.purchase_line_id:
             return super()._get_value_from_quotation(quantity)
         price_unit = self.purchase_line_id._get_stock_move_price_unit(self.date)
-        uom_quantity = self.uom_id._compute_quantity(quantity, self.product_id.uom_id)
-        quantity = min(quantity, uom_quantity)
+        quantity = min(quantity, self.uom_id._compute_quantity(self.quantity, self.product_id.uom_id))
         cost_ratio = self._get_cost_ratio(quantity)
         value = price_unit * cost_ratio
         return {

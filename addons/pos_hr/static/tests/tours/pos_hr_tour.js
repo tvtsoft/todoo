@@ -12,6 +12,38 @@ import * as Utils from "@point_of_sale/../tests/generic_helpers/utils";
 import { registry } from "@web/core/registry";
 import { negate, scan_barcode } from "@point_of_sale/../tests/generic_helpers/utils";
 
+registry.category("web_tour.tours").add("test_enable_employee_login_on_new_session", {
+    steps: () =>
+        [
+            Chrome.clickBtn("Open Register"),
+            Dialog.confirm("Open Register"),
+            ProductScreen.isShown(),
+            Chrome.clickMenuOption("Close Register"),
+            {
+                trigger: ".modal .modal-footer .btn:contains(Close Register)",
+                run: "click",
+                expectUnloadPage: true,
+            },
+            Chrome.clickBtn("Backend", { expectUnloadPage: true }),
+            BackendUtils.editShopConfiguration("Shop"),
+            {
+                trigger: ".o_field_widget[name='module_pos_hr'] input",
+                run: "click",
+            },
+            BackendUtils.saveConfiguration(),
+            BackendUtils.openShopSession("Shop"),
+            Chrome.clickBtn("Open Register"),
+            PosHr.loginScreenIsShown(),
+            PosHr.clickLoginButton(),
+            CashierSelectionPopup.has("Pos Employee1"),
+            CashierSelectionPopup.has("Pos Employee2"),
+            CashierSelectionPopup.has("Test Employee 3"),
+            CashierSelectionPopup.has("Mitchell Admin", { run: "click" }),
+            Dialog.confirm("Open Register"),
+            ProductScreen.isShown(),
+        ].flat(),
+});
+
 registry.category("web_tour.tours").add("PosHrTour", {
     steps: () =>
         [
@@ -79,7 +111,6 @@ registry.category("web_tour.tours").add("PosHrTour", {
 
             // Cash in/out should be accessible for all users.
             Chrome.doCashMove("50", "Test cash out"),
-            Dialog.discard(),
 
             // order for admin
             PosHr.clickCashierName(),
@@ -328,7 +359,7 @@ registry.category("web_tour.tours").add("pos_hr_go_backend_opened_registered", {
             CashierSelectionPopup.has("Mitchell Admin", { run: "click" }),
             Chrome.clickBtn("Open Register"),
             Chrome.existMenuOption("Close Register"),
-            Chrome.existMenuOption("Backend"),
+            Chrome.notExistMenuOption("Backend"),
 
             // Employee with user --> 403
             PosHr.clickCashierName(),
@@ -349,7 +380,7 @@ registry.category("web_tour.tours").add("pos_hr_go_backend_opened_registered", {
             CashierSelectionPopup.has("Test Manager 2", { run: "click" }),
             PosHr.enterPin("5652"),
             Chrome.existMenuOption("Close Register"),
-            Chrome.existMenuOption("Backend"),
+            Chrome.notExistMenuOption("Backend"),
 
             // Manager that opened the session --> access granted
             PosHr.clickCashierName(),
@@ -372,13 +403,13 @@ registry
                 // Employee, connected user
                 CashierSelectionPopup.has("Pos Employee1", { run: "click" }),
                 PosHr.enterPin("2580"),
-                Chrome.notExistMenuOption("Backend"),
+                Chrome.existMenuOption("Backend"),
 
                 // Manager that opened the session, not connected user
                 PosHr.clickCashierName(),
                 CashierSelectionPopup.has("Test Manager 1", { run: "click" }),
                 PosHr.enterPin("5651"),
-                Chrome.existMenuOption("Backend"),
+                Chrome.notExistMenuOption("Backend"),
             ].flat(),
     });
 

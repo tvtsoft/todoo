@@ -59,7 +59,9 @@ class SaleOrder(models.Model):
     def _compute_journal_id(self):
         super()._compute_journal_id()
         for order in self.filtered("sale_order_template_id"):
-            order.journal_id = order.sale_order_template_id.journal_id
+            order.journal_id = order.sale_order_template_id.with_company(
+                order.company_id
+            ).journal_id
 
     # === ONCHANGE METHODS ===#
 
@@ -164,6 +166,7 @@ class SaleOrder(models.Model):
         return {
             "name": self.env._("Template from %s", self.name),
             "company_id": self.company_id.id,
+            "currency_id": self.currency_id.id,
             "journal_id": self.journal_id.id,
             "note": self.note,
             "require_signature": self.require_signature,

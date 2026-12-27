@@ -236,8 +236,7 @@ class PosConfig(models.Model):
     def _get_next_order_refs(self, device_identifier='0'):
         next_number = self.order_backend_seq_id._next()
         year_2_digits = str(datetime.now().year)[-2:]
-        tracking_number = f"{int(next_number) % 1000}"
-        return f"{year_2_digits}{device_identifier}-{self.id}-{next_number}", tracking_number
+        return f"{year_2_digits}{device_identifier}-{self.id}-{next_number}", False
 
     def notify_synchronisation(self, session_id, device_identifier, records={}):
         self._notify_synchronisation(session_id, device_identifier, records)
@@ -285,6 +284,11 @@ class PosConfig(models.Model):
                 'login_number': 0,
                 'records': records,
             })
+
+    def _get_paid_orders_config_domain(self):
+        """Domain on pos.order matching configs whose paid orders are visible from this config."""
+        self.ensure_one()
+        return Domain('config_id', 'in', (self | self.trusted_config_ids).ids)
 
     def read_config_open_orders(self, domain, record_ids=[]):
         delete_record_ids = {}
@@ -449,12 +453,12 @@ class PosConfig(models.Model):
 
         self.env.cr.execute("""
             SELECT o.config_id,
-                   DATE(o.date_order AT TIME ZONE 'UTC') AS order_date,
+                   DATE(o.date_order) AS order_date,
                    SUM(o.amount_total) AS total
               FROM pos_order o
              WHERE o.config_id = ANY(%s)
                AND o.state IN ('done', 'paid', 'invoiced')
-               AND DATE(o.date_order AT TIME ZONE 'UTC') >= (CURRENT_DATE - INTERVAL '6 days')
+               AND o.date_order >= (NOW() AT TIME ZONE 'UTC')::date - 6
           GROUP BY o.config_id, order_date
         """, (self.ids,))
         rows = {}
@@ -568,12 +572,7 @@ class PosConfig(models.Model):
     @api.depends('payment_method_ids.account_bank_statement_id.balance_end')
     def _compute_current_cash_register_balance(self):
         for pos_config in self:
-            cash_method = pos_config.payment_method_ids.filtered(lambda pm: pm.type == 'cash')
-            if cash_method:
-                balance = cash_method.journal_id.current_statement_balance
-                pos_config.current_cash_register_balance = balance
-            else:
-                pos_config.current_cash_register_balance = 0
+            pos_config.current_cash_register_balance = pos_config._get_opening_balance()
 
     @api.depends('session_ids')
     def _compute_current_session_user(self):
@@ -686,6 +685,9 @@ class PosConfig(models.Model):
         """Get or create the default PoS partner for the current company."""
         partner = self.env.ref('point_of_sale.default_session_closing_partner', raise_if_not_found=False)
         default_receivable = self.env.company.account_default_pos_receivable_account_id
+        # The closing invoice puts its payment_term lines on this account, so it must be receivable
+        if default_receivable.account_type != 'asset_receivable':
+            default_receivable = self.env.company.receivable_account_id
 
         if not partner:
             partner = self.env['res.partner'].create({
@@ -1106,6 +1108,7 @@ class PosConfig(models.Model):
             WHERE (
                 partner.company_id=%s OR partner.company_id IS NULL
             )
+            AND partner.active
             ORDER BY  COALESCE(pm.order_count, 0) DESC,
                       NAME, partner.id limit %s offset %s;
         """, self.company_id.id, self._get_limited_partner_count(), offset))
@@ -1465,7 +1468,8 @@ class PosConfig(models.Model):
         cash_pm = self.sudo()._get_cash_payment_method()
         if not cash_pm:
             return 0
-        amount = cash_pm.journal_id.current_statement_balance
+        journal = cash_pm.journal_id
+        amount = journal.with_company(journal.company_id).current_statement_balance
         return amount or 0
 
     def _get_cash_payment_method(self):
@@ -1483,13 +1487,10 @@ class PosConfig(models.Model):
         self.ensure_one()
         # Ensure rounding method record is set on the invoice if needed
         rounding_method = self.env['account.cash.rounding']
-        only_cash = self.only_round_cash_method
-        available_type = ['cash'] if only_cash else ['cash', 'bank']
-        use_rounding = orders.payment_ids.filtered_domain([
-            ('payment_method_id.type', 'in', available_type),
-            ('pos_order_id.amount_difference', '!=', 0),
-        ])
-        if self.cash_rounding and use_rounding:
+        domain = Domain([('pos_order_id.amount_difference', '!=', 0)])
+        if self.only_round_cash_method:
+            domain = Domain.AND([domain, [('payment_method_id.type', 'in', ['cash'])]])
+        if self.cash_rounding and orders.payment_ids.filtered_domain(domain):
             rounding_method = self.rounding_method
 
         return rounding_method

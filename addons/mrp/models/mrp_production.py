@@ -496,9 +496,8 @@ class MrpProduction(models.Model):
     @api.depends('move_finished_ids.date_deadline')
     def _compute_date_deadline(self):
         for production in self:
-            deadline = min(production.move_finished_ids.filtered('date_deadline').mapped('date_deadline'), default=False)
-            if deadline:
-                production.date_deadline = deadline
+            if not production.date_deadline:
+                production.date_deadline = min(production.move_finished_ids.filtered('date_deadline').mapped('date_deadline'), default=False)
 
     @api.depends('workorder_ids.duration_expected')
     def _compute_duration_expected(self):
@@ -1080,12 +1079,11 @@ class MrpProduction(models.Model):
             del vals['move_byproduct_ids']
         if 'bom_id' in vals and 'move_byproduct_ids' in vals and 'move_finished_ids' in vals:
             # If byproducts are given, they take precedence over move_finished for byproduts definition
-            bom = self.env['mrp.bom'].browse(vals.get('bom_id'))
-            bom_product = bom.product_id or bom.product_tmpl_id.product_variant_id
+            product_id = vals.get('product_id') or self.product_id.id
             joined_move_ids = vals.get('move_byproduct_ids', [])
             for move_finished in vals.get('move_finished_ids', []):
                 # Remove CREATE lines from finished_ids as they do not reflect the form current state (nor the byproduct vals)
-                if move_finished[0] == Command.CREATE and move_finished[2].get('product_id') != bom_product.id:
+                if move_finished[0] == Command.CREATE and move_finished[2].get('product_id') != product_id:
                     continue
                 joined_move_ids.append(move_finished)
             vals['move_finished_ids'] = joined_move_ids
@@ -1108,7 +1106,7 @@ class MrpProduction(models.Model):
                 if not field_values.get('warehouse_id'):
                     field_values['warehouse_id'] = warehouse_id
 
-        moves_to_reassign = self.env['stock.move']
+        production_ids_to_reassign = OrderedSet()
         if vals.get('picking_type_id'):
             picking_type = self.env['stock.picking.type'].browse(vals.get('picking_type_id'))
             for production in self:
@@ -1118,7 +1116,7 @@ class MrpProduction(models.Model):
                     prev_production_name = production.name
                     production.name = picking_type.sequence_id.next_by_id()
                     production.move_raw_ids.reference_ids.filtered(lambda r: r.name == prev_production_name).name = production.name
-                    moves_to_reassign |= production.move_raw_ids
+                    production_ids_to_reassign.add(production.id)
 
         if vals.get('state') == 'progress' and 'date_start' not in vals:
             vals['date_start'] = fields.Datetime.now()
@@ -1127,13 +1125,14 @@ class MrpProduction(models.Model):
             to_update = self.filtered(lambda p: p.state == 'done')
             to_update._track_add({production.id: {'date_finished': production.date_finished} for production in to_update})
 
+        confirmed_productions = self.filtered(lambda p: p.state == 'confirmed') if 'date_start' in vals else self.env['mrp.production']
         res = super(MrpProduction, self).write(vals)
 
         for production in self:
             if 'date_start' in vals and not self.env.context.get('force_date', False):
                 if production.state in ['done', 'cancel']:
                     raise UserError(_('You cannot move a manufacturing order once it is cancelled or done.'))
-                if production.is_planned and vals.get('state') != 'progress':
+                if production.is_planned and vals.get('state') != 'progress' and not (production in confirmed_productions and production.state == 'progress'):
                     production._unplan_workorders()
             if vals.get('date_start'):
                 production.move_raw_ids.write({'date': production.date_start, 'date_deadline': production.date_start})
@@ -1154,6 +1153,7 @@ class MrpProduction(models.Model):
                 new_date_start = fields.Datetime.to_datetime(vals.get('date_start'))
                 if not production.date_finished or new_date_start >= production.date_finished:
                     production.date_finished = new_date_start + datetime.timedelta(hours=1)
+        moves_to_reassign = self.browse(production_ids_to_reassign).move_raw_ids
         if moves_to_reassign:
             moves_to_reassign._do_unreserve()
             moves_to_reassign = moves_to_reassign._filtered_for_assign()
@@ -2286,7 +2286,8 @@ class MrpProduction(models.Model):
                         new_ml_vals = dict(
                             ml_vals,
                             quantity=move.product_uom_qty,
-                            move_id=move.id
+                            move_id=move.id,
+                            production_id=move.raw_material_production_id.id,
                         )
                         move_lines_vals.append(new_ml_vals)
                     moves_to_consume |= move
@@ -2314,6 +2315,7 @@ class MrpProduction(models.Model):
                 move_line.write({
                     'quantity': taken_qty_uom,
                     'move_id': move.id,
+                    'production_id': move.raw_material_production_id.id,
                 })
                 move_qty_to_reserve -= taken_qty
                 ml_by_move[index] = (quantity - taken_qty, move_line, ml_vals)
@@ -2334,7 +2336,8 @@ class MrpProduction(models.Model):
                         new_ml_vals = dict(
                             ml_vals,
                             quantity=taken_qty_uom,
-                            move_id=move.id
+                            move_id=move.id,
+                            production_id=move.raw_material_production_id.id,
                         )
                         move_lines_vals.append(new_ml_vals)
                     quantity -= taken_qty
@@ -2762,9 +2765,18 @@ class MrpProduction(models.Model):
         })
 
         # update linked picking
-        self.env['stock.move'].search([
+        moves = self.env['stock.move'].search([
             ('production_group_id', 'in', self.production_group_id.ids),
-        ]).production_group_id = production.production_group_id
+        ])
+        moves.production_group_id = production.production_group_id
+        merged_names = set(self.mapped('name'))
+        picking_moves = moves.filtered('picking_id')
+        for records in (picking_moves, picking_moves.picking_id):
+            for origin, records_with_origin in records.grouped('origin').items():
+                if not origin:
+                    continue
+                new_origin = [production.name if name in merged_names else name for name in origin.split(',')]
+                records_with_origin.origin = ','.join(new_origin)
 
         # update linked mos
         production.production_group_id.parent_ids = [Command.set(self.production_group_id.parent_ids.ids)]
@@ -2779,12 +2791,16 @@ class MrpProduction(models.Model):
 
         self.move_dest_ids.created_production_id = production.id
 
-        if 'confirmed' in self.mapped('state'):
+        to_confirm = 'confirmed' in self.mapped('state')
+        if to_confirm:
             production.move_raw_ids._adjust_procure_method()
             (production.move_raw_ids | production.move_finished_ids).write({'state': 'confirmed'})
-            production.action_confirm()
 
         self.with_context(skip_activity=True).action_cancel()
+        # confirm after the cancel, or the reordering rules count the components of both the old and new MOs
+        if to_confirm:
+            production.action_confirm()
+
         self_sudo = self.sudo()
         groups = {production.production_group_id for production in self_sudo if production.production_group_id}
         self_sudo.production_group_id = False
@@ -2872,6 +2888,7 @@ class MrpProduction(models.Model):
         workorders_values = []
         for operation in operations_by_id.values():
             workorder_vals = {
+                'cost_mode': operation.cost_mode,
                 'name': operation.name,
                 'operation_id': operation.id,
                 'uom_id': self.uom_id.id,
@@ -2903,8 +2920,8 @@ class MrpProduction(models.Model):
                 ):
                 move_raw.bom_line_id = bom_line
                 move_raw.product_id = bom_line.product_id
-                move_raw.product_uom_qty = bom_qty / ratio
                 move_raw.uom_id = bom_line.uom_id
+                move_raw.product_uom_qty = bom_qty / ratio
                 if move_raw.operation_id != bom_line.operation_id:
                     move_raw.operation_id = bom_line.operation_id
                     move_raw.workorder_id = self.workorder_ids.filtered(lambda wo: wo.operation_id == move_raw.operation_id)
@@ -3129,23 +3146,10 @@ class MrpProduction(models.Model):
 
     def _set_quantities(self):
         self.ensure_one()
-        self.qty_producing = self.product_qty - self.qty_produced
-        self._set_qty_producing()
+        if not self.qty_producing:
+            self.qty_producing = self.product_qty - self.qty_produced
+            self._set_qty_producing()
         self._mark_byproducts_as_produced()
-
-        missing_lot_id_products = ""
-        for move in self.move_raw_ids:
-            if move.state in ('done', 'cancel') or not move.product_uom_qty:
-                continue
-            if move.picked and move.has_tracking in ('serial', 'lot') and \
-                any(not line.lot_id for line in move.move_line_ids if line.quantity and line.picked):
-                missing_lot_id_products += "\n  - %s" % move.product_id.display_name
-        if missing_lot_id_products:
-            error_msg = _(
-                "You need to supply Lot/Serial Number for products and 'consume' them: %(missing_products)s",
-                missing_products=missing_lot_id_products,
-            )
-            raise UserError(error_msg)
 
     def _get_autoprint_done_report_actions(self):
         """ Reports to auto-print when MO is marked as done

@@ -1,5 +1,5 @@
 import { test, expect, animationFrame } from "@odoo/hoot";
-import { contains, mountWithCleanup } from "@web/../tests/web_test_helpers";
+import { contains, mountWithCleanup, patchWithCleanup } from "@web/../tests/web_test_helpers";
 import { setupPosEnv } from "../utils";
 import { ProductConfiguratorPopup } from "@point_of_sale/app/components/popups/product_configurator_popup/product_configurator_popup";
 import { definePosModels } from "../data/generate_model_definitions";
@@ -163,6 +163,12 @@ const setupAndAssertExcludedValuesConfigurator = async (displayType, selector) =
 
     choco.update({ excluded_value_ids: [m] });
     vanilla.update({ excluded_value_ids: [s] });
+    store.models["product.product"].get(51).update({
+        product_template_attribute_value_ids: [choco, s],
+    });
+    store.models["product.product"].get(52).update({
+        product_template_attribute_value_ids: [vanilla, m],
+    });
     store.processProductAttributes();
 
     await mountWithCleanup(ProductConfiguratorPopup, {
@@ -230,4 +236,119 @@ test("pills and range attributes render as selectable pills", async () => {
         expect(payload.attribute_value_ids).toEqual([5]);
         expect.verifySteps(["close"]);
     }
+});
+
+const setupArchivedAttributeLine = async () => {
+    const store = await setupPosEnv();
+    // "Leather Belt" with an active "size" line (S/M) and an attribute line archived
+    // because sold variants still use it. Loading those archived variants also loads
+    // the archived line and its values.
+    const productTemplate = store.models["product.template"].get(60);
+    const attribute = store.models["product.attribute"].create({
+        name: "Type",
+        display_type: "pills",
+        create_variant: "always",
+    });
+    const archivedLine = store.models["product.template.attribute.line"].create({
+        attribute_id: attribute,
+        active: false,
+    });
+    const archivedValues = ["Old 1", "Old 2"].map((name) =>
+        store.models["product.template.attribute.value"].create({
+            name,
+            attribute_id: attribute,
+            attribute_line_id: archivedLine,
+        })
+    );
+    archivedLine.update({ product_template_value_ids: archivedValues });
+    const archivedVariant = store.models["product.product"].create({
+        product_tmpl_id: productTemplate,
+        lst_price: 0,
+        product_template_attribute_value_ids: [archivedValues[0]],
+    });
+    productTemplate.update({
+        attribute_line_ids: [store.models["product.template.attribute.line"].get(5), archivedLine],
+        product_variant_ids: [archivedVariant, ...productTemplate.product_variant_ids],
+    });
+    store.addNewOrder();
+    return { store, productTemplate };
+};
+
+test("Archived attribute line is not shown in the configurator", async () => {
+    const { store, productTemplate } = await setupArchivedAttributeLine();
+
+    let payload;
+    const popup = await mountWithCleanup(ProductConfiguratorPopup, {
+        props: {
+            productTemplate: productTemplate,
+            getPayload: (p) => (payload = p),
+            close: () => {},
+        },
+    });
+    expect(".modal .attribute").toHaveCount(1);
+    expect(".modal .alert-warning").toHaveCount(0);
+    expect(".modal-footer .btn-primary").not.toHaveClass("disabled");
+    popup.confirm();
+    expect(payload.attribute_value_ids).toEqual([8]);
+
+    const line = await store.addLineToCurrentOrder({ product_tmpl_id: productTemplate, payload });
+    expect(line.product_id.id).toBe(60);
+});
+
+test("Archived attribute line does not open the configurator", async () => {
+    const { store, productTemplate } = await setupArchivedAttributeLine();
+    // Only the archived line has a choice left.
+    productTemplate.update({
+        attribute_line_ids: [
+            store.models["product.template.attribute.line"].get(6),
+            ...productTemplate.attribute_line_ids.filter((line) => line.active === false),
+        ],
+    });
+    patchWithCleanup(store.dialog, {
+        add: () => {
+            throw new Error("The configurator should not open");
+        },
+    });
+    const payload = await store.openConfigurator(productTemplate);
+    expect(payload.attribute_value_ids).toEqual([10]);
+});
+
+test("Deleted variant combination cannot be added", async () => {
+    const store = await setupPosEnv();
+    // "Leather Belt" with a "size" line (S/M) creating variants and a `no_variant`
+    // "Customization" line, whose "M" variant has been deleted.
+    const productTemplate = store.models["product.template"].get(60);
+    productTemplate.update({
+        attribute_line_ids: store.models["product.template.attribute.line"].readMany([5, 4]),
+    });
+    store.models["product.product"].get(61).delete();
+    const order = store.addNewOrder();
+
+    const popup = await mountWithCleanup(ProductConfiguratorPopup, {
+        props: {
+            productTemplate: productTemplate,
+            getPayload: () => {},
+            close: () => {},
+        },
+    });
+
+    expect(".modal .alert-warning").toHaveCount(0);
+    expect(".modal-footer .btn-primary").not.toHaveClass("disabled");
+
+    await contains("input[id='7_9']").click(); // size "M"
+    expect(".modal .alert-warning").toHaveText(
+        "This option or combination of options is not available"
+    );
+    expect(".modal-footer .btn-primary").toHaveClass("disabled");
+
+    let alertProps;
+    patchWithCleanup(store.dialog, {
+        add: (component, props) => (alertProps = props),
+    });
+    await store.addLineToCurrentOrder({
+        product_tmpl_id: productTemplate,
+        payload: popup.computePayload(),
+    });
+    expect(alertProps.title).toBe("Variant does not exist");
+    expect(order.lines).toHaveLength(0);
 });

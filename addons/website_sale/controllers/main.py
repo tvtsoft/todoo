@@ -138,7 +138,11 @@ class WebsiteSale(payment_portal.PaymentPortal):
         # OrderBy will be parsed in orm and so no direct sql injection
         # id is added to be sure that order is a unique sort key
         order = post.get("order") or self.env.website.shop_default_sort
-        return "is_published desc, %s, id desc" % order
+        if request.env.user._is_internal():
+            # Only internal users see unpublished products: show the published ones first
+            return "is_published desc, %s, id desc" % order
+        # Leading with `is_published` would prevent the use of an index for the sort
+        return "%s, id desc" % order
 
     def _add_search_subdomains_hook(self, _search):
         return []
@@ -325,23 +329,31 @@ class WebsiteSale(payment_portal.PaymentPortal):
         in_stock=None,
         **post,
     ):
-        not_reload_request = request.httprequest.path != "/shop/reload"
+        not_reload_request = not post.get("reload")
         website = self.env.website
-        if not_reload_request and not website.has_ecommerce_access():
+        if not website.has_ecommerce_access():
             return request.redirect(f"/web/login?redirect={request.httprequest.path}")
 
         post = {k: v for k, v in post.items() if not k.startswith("_")}
         # TODO: remove support for `category` query param in version 20 (or later).
         category = self._validate_and_get_category(category)
-        if category:
-            path = category.website_url + (f"/page/{page}" if page else "")
+        slug = self.env["ir.http"]._slug
+        # 308 rewrites can change the order of the path's parameters and add characters before, after
+        # & inbetween them. This means we can't check the order of the categories or if they are
+        # in excess, because it would lead to infinite redirection if the new 308 url does not match.
+        # We instead check that all categories are present, because that cannot be changed by 308 rewrites.
+        if (
+            not_reload_request and
+            category and
+            any(slug(cat) not in request.httprequest.path for cat in category.parents_and_self[-5:])
+        ):
             # Redirect to the correct category URL if needed. There are 2 potential reasons for
             # redirecting:
             # - The category was given as a query parameter instead of in the path,
             # - The category's parents (if any) weren't included in the path.
-            if not_reload_request and path != request.httprequest.path:
-                url = urlparse(request.httprequest.url)
-                return request.redirect(url._replace(path=path).geturl(), code=301)
+            path = self.env["ir.http"]._url_for(category.website_url + (f"/page/{page}" if page else ""))
+            url = urlsplit(request.httprequest.url)
+            return request.redirect(url._replace(path=path).geturl(), code=301)
 
         try:
             min_price = float(min_price)
@@ -406,11 +418,12 @@ class WebsiteSale(payment_portal.PaymentPortal):
         )
 
         # Check if we need to refresh the cached pricelist
+        # TODO: remove in master, the session key is no longer set since 19.0
         now = datetime.timestamp(datetime.now())
         if "website_sale_pricelist_time" in request.session:
             pricelist_save_time = request.session["website_sale_pricelist_time"]
             if pricelist_save_time < now - 60 * 60:
-                self.env.website.sudo().pricelist_id = False
+                self.env.website._set_current_pricelist(False)
                 # restart the counter
                 request.session["website_sale_pricelist_time"] = now
 
@@ -469,10 +482,28 @@ class WebsiteSale(payment_portal.PaymentPortal):
             attribute_value_dict,
             tags=tags if filter_by_tags_enabled else None,
         )
-        shop_query = request.env["product.template"]._search(shop_domain)
-
         filters_domain = self._get_shop_domain(search_term, category, attribute_value_dict={})
-        filters_query = request.env["product.template"]._search(filters_domain)
+        # Match the costly search domain once for all the facet queries, unless there are
+        # too many ids, which would make those queries slower than the subqueries.
+        IN_MAX = 10_000
+        if search_term and product_count <= IN_MAX:
+            filters_ids = (
+                self
+                .env["product.template"]
+                ._search(filters_domain, limit=IN_MAX + 1)
+                .get_result_ids()
+            )
+            if len(filters_ids) <= IN_MAX:
+                filters_domain = Domain("id", "in", filters_ids)
+                # `shop_domain` is `filters_domain` restricted to the attributes and tags
+                shop_domain = filters_domain & self._get_shop_domain(
+                    search=None,
+                    category=None,
+                    attribute_value_dict=attribute_value_dict,
+                    tags=tags if filter_by_tags_enabled else None,
+                )
+        shop_query = self.env["product.template"]._search(shop_domain)
+        filters_query = self.env["product.template"]._search(filters_domain)
 
         filter_by_price_enabled = website.is_view_active("website_sale.filter_products_price")
         if filter_by_price_enabled:
@@ -537,6 +568,8 @@ class WebsiteSale(payment_portal.PaymentPortal):
             )
             on_sale_ids = {pid for pid, prices in sales_prices.items() if "base_price" in prices}
         if "out_of_stock" in ribbon_assign_values:
+            # Fetch only the fields read below, rather than all the columns of every result
+            search_product.fetch(["is_storable", "allow_out_of_stock_order"])
             sold_out_ids = {p.id for p in search_product if p._is_sold_out()}
 
         show_on_sale_filter = bool(on_sale_ids) or (
@@ -571,9 +604,11 @@ class WebsiteSale(payment_portal.PaymentPortal):
         # categories
 
         Category = self.env["product.public.category"]
-        categs_domain = (
-            Domain("parent_id", "=", False) & Domain("not_in_shop", "=", False) & website_domain
-        )
+        categs_domain = Domain("not_in_shop", "=", False) & website_domain
+        # The sidebar renders the whole category tree: fetch it at once rather than level by level
+        show_category_tree = website.is_view_active("website_sale.products_categories")
+        if not show_category_tree:
+            categs_domain &= Domain("parent_id", "=", False)
         if search:
             # using a sub-query is more efficient than using a query in the shape of "ids in (...)"
             # when there are 100k product ids to match.
@@ -584,6 +619,9 @@ class WebsiteSale(payment_portal.PaymentPortal):
         else:
             search_categories = Category
         categs = Category.search_fetch(categs_domain)
+        if show_category_tree:
+            # `filtered` keeps the whole tree as prefetch ids
+            categs = categs.filtered(lambda c: not c.parent_id)
 
         category_entries = Category
         if category:
@@ -729,7 +767,9 @@ class WebsiteSale(payment_portal.PaymentPortal):
 
     @route(["/shop/reload"], type="jsonrpc", auth="public", website=True)
     def shop_reload(self, *args, **kwargs):
-        response = self.shop(*args, **kwargs)
+        if not self.env.website.has_ecommerce_access():
+            raise NotFound
+        response = self.shop(*args, reload=True, **kwargs)
         html_content = response.render()
         product_count = response.qcontext.get("search_count", 0)
 
@@ -764,13 +804,16 @@ class WebsiteSale(payment_portal.PaymentPortal):
 
         request.update_context(website_sale_product_page=True)
         # TODO: remove support for deprecated paths in version 20 (or later).
-        path = product.website_url
         # Redirect to the correct product URL if needed. There are 2 potential reasons for
         # redirecting:
         # - A `/product` prefix was included in the path,
         # - A category slug was included in the path.
-        if path != request.httprequest.path:
+        if (
+            request.httprequest.path.startswith(f"{SHOP_PATH}/product/") or
+            kwargs.get("category")
+        ):
             query = request.httprequest.args.to_dict(flat=False)
+            query.pop("category", None)
             return request.redirect(product._get_product_url(query), code=301)
 
         search_term = kwargs.get("search")
@@ -1048,7 +1091,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
             "structured_data": structured_data,
             "shop_path": SHOP_PATH,
             "reset_filters": reset_filters,
-            "user_email": self.env.user.email
+            "user_email": self.env.user.email_normalized
             or request.session.get("stock_notification_email", ""),
         }
 
@@ -1143,7 +1186,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
 
         :param 'product.pricelist'|None pricelist: The new pricelist. If None resets the pricelist.
         """
-        self.env.website.sudo().pricelist_id = pricelist
+        self.env.website._set_current_pricelist(pricelist)
 
         if not (order_sudo := request.cart):
             return
@@ -1242,7 +1285,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
         "/shop/address", type="http", methods=["GET"], auth="public", website=True, sitemap=False
     )
     def shop_address(
-        self, partner_id=None, address_type="billing", use_delivery_as_billing=None, **query_params
+        self, partner_id=None, address_type=None, use_delivery_as_billing=None, **query_params
     ):
         """Display the address form.
 
@@ -1265,6 +1308,12 @@ class WebsiteSale(payment_portal.PaymentPortal):
             "/shop/address", order_sudo
         ):
             return request.redirect(redirect)
+
+        if not address_type:
+            if not partner_id and not order_sudo._is_anonymous_cart():
+                partner_id = order_sudo.partner_id.id
+            else:
+                address_type = "billing"
 
         # Retrieve the partner whose address to update, if any, and its address type.
         partner_sudo, address_type = self._prepare_address_update(
@@ -1322,6 +1371,14 @@ class WebsiteSale(payment_portal.PaymentPortal):
             "only_services": order_sudo.only_services,
             "discard_url": callback or (is_anonymous_cart and "/shop/cart") or "/shop/checkout",
         }
+
+    @route()
+    def portal_address_country_info(self, country, address_type, **kwargs):
+        """Override of `portal` to compute the required fields with the cart, which may not need a
+        full address."""
+        return super().portal_address_country_info(
+            country, address_type, order_sudo=request.cart, **kwargs
+        )
 
     def _get_default_country(self, order_sudo=False, **kwargs):
         """Override `portal` to return country of customer if customer is not logged in."""
@@ -1503,6 +1560,8 @@ class WebsiteSale(payment_portal.PaymentPortal):
         )
         creation_context = clean_context(self.env.context)
         creation_context.update({
+            # The customer creates their own address: don't notify the assigned salesperson.
+            "mail_auto_subscribe_no_notify": True,
             # 'no_vat_validation': True,  # TODO VCR VAT validation or not ?
         })
         return self.env["res.partner"].sudo().with_context(creation_context).create(address_values)
@@ -1797,7 +1856,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
         if order_sudo.amount_total and not tx_sudo:
             return request.redirect(SHOP_PATH)
 
-        if not order_sudo.amount_total and not tx_sudo and order_sudo.state == "draft":
+        if not order_sudo.amount_total and order_sudo.state == "draft":
             # Customer didn't go through /shop/payment/transaction since there is nothing to pay,
             # confirm the order if it is valid.
             if redirect := self.env["website.checkout.step"].validate_checkout_progress(
@@ -1884,7 +1943,8 @@ class WebsiteSale(payment_portal.PaymentPortal):
         sale_order_id = request.session.get("sale_last_order_id")
         if sale_order_id:
             sale_order = self.env["sale.order"].sudo().browse(sale_order_id)
-            filename = "%s.pdf" % (f"Order - {sale_order.name}" or "Order")
+            order_name = sale_order.name
+            filename = "%s.pdf" % (f"Order - {order_name}" if order_name else "Order")
             pdf, _ = (
                 self
                 .env["ir.actions.report"]
@@ -2165,4 +2225,6 @@ class WebsiteSale(payment_portal.PaymentPortal):
         for pa, pavs in grouped_attributes_values.items():
             query[slug(pa)] = ",".join([slug(pav) for pav in pavs])
         url = urlparse(request.httprequest.url)
-        return url._replace(query=urlencode(query, doseq=True)).geturl()
+        return url._replace(
+            path=self.env["ir.http"]._url_for(url.path), query=urlencode(query, doseq=True)
+        ).geturl()

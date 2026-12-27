@@ -6,10 +6,14 @@ import {
     click,
     contains,
     defineMailModels,
+    dragenterFiles,
+    dropFiles,
     focus,
     hover,
+    inputFiles,
     insertText,
     listenStoreFetch,
+    mailModels,
     onRpcBefore,
     openDiscuss,
     openFormView,
@@ -25,9 +29,10 @@ import {
 import { htmlInsertText } from "@mail/../tests/mail_test_helpers_html";
 import { mail_store } from "@mail/../tests/mock_server/mail_mock_server";
 import { MailMessage } from "@mail/../tests/mock_server/mock_models/mail_message";
+import { Gif } from "@mail/core/common/gif";
 import { Message } from "@mail/core/common/message";
 import { LONG_PRESS_DELAY } from "@mail/utils/common/hooks";
-import { describe, expect, test } from "@odoo/hoot";
+import { after, describe, expect, test } from "@odoo/hoot";
 import {
     animationFrame,
     leave,
@@ -43,6 +48,7 @@ import {
     Command,
     MockServer,
     mockService,
+    mountWithCleanup,
     patchWithCleanup,
     serverState,
     withUser,
@@ -382,6 +388,107 @@ test("Full composer opens with the message's live edited content", async () => {
     await click(".dropdown-item:contains('Edit in Full Composer')");
     await contains(".modal .odoo-editor-editable .o-paragraph:text('new text')");
     await contains(".modal .odoo-editor-editable:not(:text('original message'))");
+});
+
+test("Full composer opens with the attachments of the inline edit composer once uploaded", async () => {
+    const pyEnv = await startServer();
+    const partnerId = pyEnv["res.partner"].create({ name: "TestPartner" });
+    pyEnv["mail.message"].create({
+        author_id: serverState.partnerId,
+        body: "original message",
+        message_type: "comment",
+        model: "res.partner",
+        res_id: partnerId,
+    });
+    const { promise: uploadAllowed, resolve: allowUpload } = Promise.withResolvers();
+    onRpcBefore("/mail/attachment/upload", () => uploadAllowed);
+    const defaultAttachmentNames = [];
+    mockService("action", {
+        doAction(action) {
+            if (action.res_model === "mail.compose.message") {
+                for (const id of action.context.default_attachment_ids) {
+                    defaultAttachmentNames.push(pyEnv["ir.attachment"].browse(id)[0].name);
+                }
+            }
+            return super.doAction(...arguments);
+        },
+    });
+    await start();
+    await openFormView("res.partner", partnerId);
+    await click(".o-mail-Message [title='Expand']");
+    await click(".o-dropdown-item:text('Edit')");
+    await inputFiles(".o-mail-Message .o-mail-Composer .o_input_file", [
+        new File(["hello, world"], "text.txt", { type: "text/plain" }),
+    ]);
+    await contains(".o-mail-Message .o-mail-Composer .o-mail-AttachmentContainer.o-isUploading");
+    await click(".o-mail-Message .o-mail-Composer button[title='More Actions']");
+    await click(".dropdown-item:contains('Edit in Full Composer')");
+    await contains(".o_notification:text('Please wait while the file is uploading.')");
+    await contains(".modal", { count: 0 });
+    allowUpload();
+    await contains(
+        ".o-mail-Message .o-mail-Composer .o-mail-AttachmentContainer:not(.o-isUploading)"
+    );
+    await click(".o-mail-Message .o-mail-Composer button[title='More Actions']");
+    await click(".dropdown-item:contains('Edit in Full Composer')");
+    await contains(".modal .o_form_view");
+    expect(defaultAttachmentNames).toEqual(["text.txt"]);
+});
+
+test("Files added in the full composer of an edited message stay out of the chatter composer", async () => {
+    const originalViews = mailModels.MailComposeMessage._views;
+    mailModels.MailComposeMessage._views = {
+        "form,false": `
+            <form js_class="mail_composer_form">
+                <field name="model" invisible="1"/>
+                <field name="res_ids" invisible="1"/>
+                <field name="body" widget="html_composer_message"/>
+                <field name="attachment_ids" widget="mail_composer_attachment_list"/>
+                <footer>
+                    <button name="action_update_message" type="object" string="Save"/>
+                    <field name="attachment_ids" widget="mail_composer_attachment_selector"/>
+                </footer>
+            </form>
+        `,
+    };
+    after(() => (mailModels.MailComposeMessage._views = originalViews));
+    const pyEnv = await startServer();
+    const partnerId = pyEnv["res.partner"].create({ name: "TestPartner" });
+    pyEnv["mail.message"].create({
+        author_id: serverState.partnerId,
+        body: "original message",
+        message_type: "comment",
+        model: "res.partner",
+        res_id: partnerId,
+    });
+    mockService("action", {
+        doAction(action) {
+            if (action.res_model === "mail.compose.message") {
+                action.context.default_res_ids = JSON.stringify(action.context.default_res_ids);
+            }
+            return super.doAction(...arguments);
+        },
+    });
+    await start();
+    await openFormView("res.partner", partnerId);
+    await click(".o-mail-Message [title='Expand']");
+    await click(".o-dropdown-item:text('Edit')");
+    await click(".o-mail-Message .o-mail-Composer button[title='More Actions']");
+    await click(".dropdown-item:contains('Edit in Full Composer')");
+    await inputFiles(".modal .o_field_mail_composer_attachment_selector .o_input_file", [
+        new File(["hello, world"], "text.txt", { type: "text/plain" }),
+    ]);
+    await contains(".modal [name='attachment_ids'] a:text('text.txt')");
+    // same with a file dropped on the full composer
+    const droppedFile = new File(["dropped"], "dropped.txt", { type: "text/plain" });
+    await dragenterFiles(".modal .o_form_view", [droppedFile]);
+    await dropFiles(".o-Dropzone", [droppedFile]);
+    await contains(".modal [name='attachment_ids'] a:text('dropped.txt')");
+    await click(".modal button:contains('Save')");
+    await contains(".modal", { count: 0 });
+    await click(".o-mail-Chatter-sendMessage");
+    await contains(".o-mail-Chatter .o-mail-Composer");
+    await contains(".o-mail-Chatter .o-mail-Composer .o-mail-AttachmentContainer", { count: 0 });
 });
 
 test("Editing a message written with the full composer offers to reopen it", async () => {
@@ -1145,6 +1252,82 @@ test("Reaction with long content stays inside the thread", async () => {
     await contains(`.o-mail-MessageReactionMenu button[title='${content}']`);
 });
 
+test("Reaction summary closes when leaving it", async () => {
+    const pyEnv = await startServer();
+    const channelId = pyEnv["discuss.channel"].create({
+        channel_type: "channel",
+        name: "channel1",
+    });
+    const messageId = pyEnv["mail.message"].create({
+        body: "Hello world",
+        res_id: channelId,
+        message_type: "comment",
+        model: "discuss.channel",
+    });
+    pyEnv["mail.message.reaction"].create({
+        message_id: messageId,
+        content: "😅",
+        partner_id: serverState.partnerId,
+    });
+    await start();
+    await openDiscuss(channelId);
+    await hover(".o-mail-MessageReaction");
+    await contains(".o-mail-MessageReactionList-preview");
+    await hover(".o-mail-MessageReactionList-preview");
+    await hover(".o-mail-Composer-input");
+    await contains(".o-mail-MessageReactionList-preview", { count: 0 });
+});
+
+test("Reaction summary opens again after clicking it", async () => {
+    const pyEnv = await startServer();
+    const channelId = pyEnv["discuss.channel"].create({
+        channel_type: "channel",
+        name: "channel1",
+    });
+    const messageId = pyEnv["mail.message"].create({
+        body: "Hello world",
+        res_id: channelId,
+        message_type: "comment",
+        model: "discuss.channel",
+    });
+    pyEnv["mail.message.reaction"].create({
+        message_id: messageId,
+        content: "😅",
+        partner_id: serverState.partnerId,
+    });
+    await start();
+    await openDiscuss(channelId);
+    await hover(".o-mail-MessageReaction");
+    await contains(".o-mail-MessageReactionList-preview");
+    await hover(".o-mail-MessageReactionList-preview");
+    await click(".o-mail-MessageReactionList-preview");
+    await contains(".o-mail-MessageReactionMenu");
+    await press("Escape");
+    await contains(".o-mail-MessageReactionMenu", { count: 0 });
+    await contains(".o-mail-MessageReactionList-preview", { count: 0 });
+    await hover(".o-mail-MessageReaction");
+    await contains(".o-mail-MessageReactionList-preview");
+    await hover(".o-mail-Message-body");
+    await hover(".o-mail-MessageReactionList-preview");
+    await click(".o-mail-MessageReactionList-preview");
+    await contains(".o-mail-MessageReactionMenu");
+    await press("Escape");
+    await contains(".o-mail-MessageReactionMenu", { count: 0 });
+    await contains(".o-mail-MessageReactionList-preview", { count: 0 });
+    await hover(".o-mail-MessageReaction");
+    await contains(".o-mail-MessageReactionList-preview");
+    await hover(".o-mail-Message-body");
+    await hover(".o-mail-MessageReaction");
+    await hover(".o-mail-MessageReactionList-preview");
+    await click(".o-mail-MessageReactionList-preview");
+    await contains(".o-mail-MessageReactionMenu");
+    await press("Escape");
+    await contains(".o-mail-MessageReactionMenu", { count: 0 });
+    await contains(".o-mail-MessageReactionList-preview", { count: 0 });
+    await hover(".o-mail-MessageReaction");
+    await contains(".o-mail-MessageReactionList-preview");
+});
+
 test("Select already reacted emoji from quick reaction removes the reaction on message", async () => {
     const pyEnv = await startServer();
     const channelId = pyEnv["discuss.channel"].create({
@@ -1436,7 +1619,7 @@ test("can bookmark a persistent message without thread", async () => {
     });
     await start();
     await openDiscuss(MENU_ACTIVE_IDS.NOTIFICATION);
-    await click(".o-mail-MessagingMenuItem:has(:text('You: Test')) [title='Message Actions']");
+    await click(".o-mail-MessageInCard:has(:text('Test')) [title='Message Actions']");
     await click(".o-dropdown-item:text('Bookmark')");
     await click(".o-mail-MessagingMenu-tab:has(:text('Bookmarks'))");
     await contains(".o-mail-MessagingMenuItem:has(:text('You: Test'))");
@@ -1932,9 +2115,9 @@ test("allow attachment delete on authored message", async () => {
     await contains(".o-mail-AttachmentImage");
     await click("button[title='Remove']");
     await contains(
-        ".modal-dialog .modal-body p:text('Are you sure you want to delete \"BLAH\"? This action cannot be undone.')"
+        ".modal-dialog .modal-body p:text('Ready to say goodbye to \"BLAH\"? It will be gone forever!')"
     );
-    await click(".modal-footer .btn-primary");
+    await click(".modal-footer .btn-danger");
     await contains(".o-mail-AttachmentImage", { count: 0 });
 });
 
@@ -2254,7 +2437,7 @@ test("delete all attachments of a message with some text content should still ke
     await openDiscuss(channelId);
     await contains(".o-mail-Message");
     await click(".o-mail-AttachmentContainer button[title='Remove']");
-    await click(".modal button:text('Delete Attachment')");
+    await click(".modal button:text('Delete')");
     await contains(".o-mail-Message");
 });
 
@@ -2753,6 +2936,19 @@ test("Pause GIF attachment when thread is not focused", async () => {
     await contains(".o-mail-AttachmentImage[data-paused]");
     await focus(".o-mail-Thread");
     await contains(".o-mail-AttachmentImage:not([data-paused])");
+});
+
+test("GIF snapshot loads same-origin URLs in CORS mode", async () => {
+    patchWithCleanup(CanvasRenderingContext2D.prototype, {
+        drawImage(image) {
+            expect.step(`crossOrigin: ${image.crossOrigin}`);
+            return super.drawImage(...arguments);
+        },
+    });
+    await mountWithCleanup(Gif, {
+        props: { src: `${window.location.origin}/web/static/img/sep-a.gif`, paused: true },
+    });
+    await expect.waitForSteps(["crossOrigin: anonymous"]);
 });
 
 test("Prettify message links", async () => {

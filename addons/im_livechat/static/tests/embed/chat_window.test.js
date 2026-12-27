@@ -18,11 +18,20 @@ import {
     triggerHotkey,
 } from "@mail/../tests/mail_test_helpers";
 import { Attachment } from "@mail/core/common/attachment_model";
+import { DiscussChannel } from "@mail/discuss/core/common/discuss_channel_model";
 import { describe, expect, mockFetch, test } from "@odoo/hoot";
-import { Command, patchWithCleanup, serverState, withUser } from "@web/../tests/web_test_helpers";
+import { waitUntil } from "@odoo/hoot-dom";
+import {
+    Command,
+    getService,
+    patchWithCleanup,
+    serverState,
+    withUser,
+} from "@web/../tests/web_test_helpers";
 import { location } from "@web/core/browser/browser";
 import { deserializeDateTime } from "@web/core/l10n/dates";
 import { rpc } from "@web/core/network/rpc";
+import { registry } from "@web/core/registry";
 import { getOrigin } from "@web/core/utils/urls";
 import { session } from "@web/session";
 
@@ -131,6 +140,36 @@ test("Portal users should not be able to start a call", async () => {
     await contains(".o-mail-ChatWindow-header .o-mail-ActionList-button", { count: 2 });
     await contains(".o-mail-ChatWindow-header .o-mail-ActionList-button[title='Fold']");
     await contains(".o-mail-ChatWindow-header .o-mail-ActionList-button[title*='Close']");
+});
+
+test("Logged-in visitor can join a call before the store is initialized", async () => {
+    mockGetMedia();
+    const pyEnv = await startServer();
+    const livechatChannelId = await loadDefaultEmbedConfig();
+    const joelUid = pyEnv["res.users"].create({
+        name: "Joel",
+        share: true,
+        login: "joel",
+        password: "joel",
+    });
+    const joelPid = pyEnv["res.partner"].create({ name: "Joel", user_ids: [joelUid] });
+    const channelId = pyEnv["discuss.channel"].create({
+        channel_member_ids: [
+            Command.create({ partner_id: serverState.partnerId }),
+            Command.create({ partner_id: joelPid }),
+        ],
+        channel_type: "livechat",
+        livechat_channel_id: livechatChannelId,
+    });
+    setupChatHub({ opened: [channelId] });
+    registry.category("services").remove("mail.core.public.web");
+    await start({ authenticateAs: { login: "joel", password: "joel" }, waitUntilSubscribe: false });
+    await contains(".o-mail-ChatWindow");
+    await withUser(serverState.userId, () =>
+        rpc("/mail/rtc/channel/join_call", { channel_id: channelId }, { silent: true })
+    );
+    await click(".o-discuss-Call button[title='Join Call']");
+    await contains(".o-discuss-CallActionList button[title='Disconnect']");
 });
 
 test("avatar url contains access token for non-internal users", async () => {
@@ -415,4 +454,98 @@ test("Agent sees their own avatar on the chat bubble of their own live chat", as
             serverState.partnerId
         }/avatar_128?unique=${deserializeDateTime(partner.write_date).ts}']`
     );
+});
+
+test("Portal users can mute the livechat conversation from the embed chat window", async () => {
+    const pyEnv = await startServer();
+    const livechatChannelId = await loadDefaultEmbedConfig();
+    const joelPid = pyEnv["res.partner"].create({ name: "Joel" });
+    pyEnv["res.users"].create({
+        name: "Joel",
+        partner_id: joelPid,
+        share: true,
+        login: "joel",
+        password: "joel",
+    });
+    pyEnv["res.partner"].write(serverState.partnerId, { user_livechat_username: "MitchellOp" });
+    const operatorUserId = serverState.userId;
+    patchWithCleanup(DiscussChannel.prototype, {
+        notifyMessageToUser(message) {
+            expect.step(`should notify: ${this.shouldNotifyMessageToUser(message)}`);
+            return super.notifyMessageToUser(...arguments);
+        },
+    });
+    const channelId = pyEnv["discuss.channel"].create({
+        channel_member_ids: [
+            Command.create({ partner_id: serverState.partnerId }),
+            Command.create({ partner_id: joelPid }),
+        ],
+        channel_type: "livechat",
+        livechat_channel_id: livechatChannelId,
+    });
+    setupChatHub({ opened: [channelId] });
+    await start({ authenticateAs: { login: "joel", password: "joel" } });
+    await postLivechatMessage("Hello MitchellOp!");
+    const channel = getService("mail.store")["discuss.channel"].get(channelId);
+    // mute
+    await click("[title='Open Actions Menu']");
+    await click(".o-dropdown-item:text('Mute Conversation')");
+    await click(".o-dropdown-item:text('Until I turn it back on')");
+    await waitUntil(() => channel.self_member_id?.mute_until_dt);
+    await withUser(operatorUserId, () =>
+        rpc("/mail/message/post", {
+            post_data: {
+                body: "Muted",
+                message_type: "comment",
+            },
+            thread_id: channelId,
+            thread_model: "discuss.channel",
+        })
+    );
+    await contains(".o-mail-Message-body:text('Muted')");
+    await expect.waitForSteps(["should notify: false"]);
+    // unmute
+    await click("[title='Open Actions Menu']");
+    await click(".o-dropdown-item:text('Mute Conversation')");
+    await click("button:contains('Unmute Conversation')");
+    await waitUntil(() => !channel.self_member_id.mute_until_dt);
+    await withUser(operatorUserId, () =>
+        rpc("/mail/message/post", {
+            post_data: {
+                body: "Not Muted",
+                message_type: "comment",
+            },
+            thread_id: channelId,
+            thread_model: "discuss.channel",
+        })
+    );
+    await contains(".o-mail-Message-body:text('Not Muted')");
+    await expect.waitForSteps(["should notify: true"]);
+});
+
+test("Portal users cannot mute a transient livechat conversation", async () => {
+    const pyEnv = await startServer();
+    await loadDefaultEmbedConfig();
+    const joelPid = pyEnv["res.partner"].create({ name: "Joel" });
+    pyEnv["res.users"].create({
+        name: "Joel",
+        partner_id: joelPid,
+        share: true,
+        login: "joel",
+        password: "joel",
+    });
+    await start({
+        authenticateAs: { login: "joel", password: "joel" },
+        waitUntilSubscribe: false,
+    });
+    await click(".o-livechat-LivechatButton");
+    await contains(".o-mail-Thread[data-transient]");
+    await contains(".o-mail-ChatWindow-header");
+    // mute is the only dropdown action: menu is not available on transient channel
+    await contains("[title='Open Actions Menu']", { count: 0 });
+    // conversation is persisted after the first message: mute becomes available
+    await postLivechatMessage("Hello!");
+    await contains(".o-mail-Thread:not([data-transient])");
+    await click("[title='Open Actions Menu']");
+    await contains(".o-dropdown-item:text('Mute Conversation')");
 });

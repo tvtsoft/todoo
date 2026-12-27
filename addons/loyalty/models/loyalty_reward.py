@@ -270,6 +270,7 @@ class LoyaltyReward(models.Model):
             elif reward.program_type == "ewallet":
                 reward_string = reward.env._("eWallet")
             elif reward.reward_type == "product":
+                max_product_in_description = 5
                 products = reward.reward_product_ids
                 if len(products) == 0:
                     reward_string = reward.env._("Free Product")
@@ -280,12 +281,24 @@ class LoyaltyReward(models.Model):
                             display_default_code=False
                         ).display_name,
                     )
-                else:
+                elif len(products) <= max_product_in_description:
                     reward_string = reward.env._(
                         "Free Product - [%s]",
                         ", ".join(
                             products.with_context(display_default_code=False).mapped("display_name")
                         ),
+                    )
+                else:
+                    # Avoid huge description: brings no value on SOL and causes
+                    # `psycopg2.errors.ProgramLimitExceeded` error if too long
+                    # as this description will be used for the name of the
+                    # discount product created for this reward, which is indexed
+                    reward_string = reward.env._(
+                        "Free Product - [%(products)s, and %(count)s more]",
+                        products=', '.join(
+                            products[:max_product_in_description].with_context(display_default_code=False).mapped('display_name')
+                        ),
+                        count=len(products) - max_product_in_description,
                     )
             elif reward.reward_type == "discount":
                 format_string = "%(amount)g %(symbol)s"
@@ -372,10 +385,14 @@ class LoyaltyReward(models.Model):
                 self.discount_line_product_id.action_archive()
         return res
 
-    def update_field_translations(self, field_name, translations, source_lang=''):
-        res = super().update_field_translations(field_name, translations, source_lang=source_lang)
-        if field_name == 'description' and self.discount_line_product_id:
-            self.discount_line_product_id.update_field_translations('name', translations, source_lang=source_lang)
+    def _update_field_translations(self, field_name, translations, digest=None, source_lang=""):
+        res = super()._update_field_translations(
+            field_name, translations, digest=digest, source_lang=source_lang
+        )
+        if field_name == "description" and self.discount_line_product_id:
+            self.discount_line_product_id._update_field_translations(
+                "name", translations, digest=digest, source_lang=source_lang
+            )
         return res
 
     def unlink(self):

@@ -15,9 +15,9 @@ from odoo.addons.bus.tests.common import BusResult
 from odoo.addons.mail.models.discuss.discuss_channel import group_avatar
 from odoo.addons.mail.tests.common import MailCommon, mail_new_test_user
 from odoo.addons.mail.tools.discuss import Store
-from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.exceptions import AccessError, ConcurrencyError, UserError, ValidationError
 from odoo.tests import HttpCase, users
-from odoo.tools import BinaryBytes, html_escape, mute_logger
+from odoo.tools import BinaryBytes, convert_file, html_escape, mute_logger
 
 
 class TestChannelInternals(MailCommon, HttpCase):
@@ -100,6 +100,14 @@ class TestChannelInternals(MailCommon, HttpCase):
         channel.write({"active": False})
         self.assertFalse(channel.active)
 
+    def test_builtin_channel_recreated_on_upgrade(self):
+        """A deleted built-in channel recreated on upgrade should get its default name."""
+        self.env.ref("mail.channel_admin").unlink()
+        convert_file(self.env, "mail", "data/discuss_channel_data.xml", idref={}, mode="update")
+        channel_admin = self.env.ref("mail.channel_admin")
+        self.assertEqual(channel_admin.name, "Administrators")
+        self.assertEqual(channel_admin.description, "General channel for administrators.")
+
     @users('employee')
     @freeze_time("2020-03-22 10:42:06")
     def test_channel_members(self):
@@ -140,6 +148,7 @@ class TestChannelInternals(MailCommon, HttpCase):
                                     "id": message.id,
                                     "incoming_email_cc": False,
                                     "incoming_email_to": False,
+                                    "linkedSubChannel": False,
                                     "message_link_preview_ids": [],
                                     "message_type": "notification",
                                     "model": "discuss.channel",
@@ -994,6 +1003,14 @@ class TestChannelInternals(MailCommon, HttpCase):
         ):
             channel.image_128 = BinaryBytes(b"<svg/>")
 
+    def test_group_write_empty_name(self):
+        group = self.env["discuss.channel"]._create_group(
+            users_to=self.user_employee,
+            name="Group",
+        )
+        group.write({"name": False})
+        self.assertEqual(group.name, "")
+
     @freeze_time("2025-04-08 10:00:00")
     def test_channel_notification(self):
         all_test_user = mail_new_test_user(
@@ -1071,7 +1088,7 @@ class TestChannelInternals(MailCommon, HttpCase):
         ])
         self.assertEqual(len(all_notif), 1, "all + mention message = needaction")
         self.assertEqual(len(mentions_notif), 1, "mentions + mention message = needaction")
-        self.assertEqual(len(nothing_notif), 1, "nothing + mention message = no needaction")
+        self.assertEqual(len(nothing_notif), 1, "nothing + mention message = needaction")
 
         # mute the channel
         now = datetime.now()
@@ -1098,7 +1115,7 @@ class TestChannelInternals(MailCommon, HttpCase):
         ])
         self.assertEqual(len(all_notif), 0, "mute + all + normal message = no needaction")
         self.assertEqual(len(mentions_notif), 0, "mute + mentions + normal message = no needaction")
-        self.assertEqual(len(nothing_notif), 0, "mute + nothing + normal message = needaction")
+        self.assertEqual(len(nothing_notif), 0, "mute + nothing + normal message = no needaction")
 
         # sending mention message
         with self.with_user("employee"):
@@ -1455,6 +1472,19 @@ class TestChannelInternals(MailCommon, HttpCase):
         channel_ids = [c["id"] for c in result.get("discuss.channel", [])]
         self.assertEqual(channel_ids[0], favorite.id, "Favorite channel should come first")
 
+    def test_search_skips_own_channel_of_other_group(self):
+        john = mail_new_test_user(self.env, groups="base.group_user", login="john")
+        allowed = self.env["discuss.channel"].create({"name": "test_allowed"})
+        restricted = self.env["discuss.channel"].create({"name": "test_restricted"})
+        (allowed | restricted)._add_members(users=john, post_joined_message=False)
+        restricted.channel_member_ids.filtered(lambda m: m.partner_id == john.partner_id).is_favorite = True
+        restricted.group_public_id = self.env.ref("base.group_system")
+        self.authenticate(john.login, john.login)
+        result = self.make_jsonrpc_request("/discuss/search", {"term": "test"})
+        channel_ids = [c["id"] for c in result.get("discuss.channel", [])]
+        self.assertIn(allowed.id, channel_ids)
+        self.assertNotIn(restricted.id, channel_ids)
+
     def test_channel_self_join_no_push_notification(self):
         """When a user joins a channel via the Join button themselves, they
         should NOT receive push notification"""
@@ -1489,6 +1519,31 @@ class TestChannelInternals(MailCommon, HttpCase):
             meeting.with_user(self.test_user).write({"default_display_mode": False})
         meeting.with_user(self.user_employee).write({"default_display_mode": False})
         self.assertFalse(meeting.default_display_mode)
+
+    @users("employee")
+    def test_convert_meeting_to_group_chat(self):
+        meeting = self.env["discuss.channel"]._create_group(
+            users_to=self.user_employee,
+            default_display_mode="video_full_screen",
+        )
+        self.authenticate(self.env.user.login, self.env.user.login)
+        with self.assertNoLogs("odoo.http", "WARNING"):  # no read-only retry
+            self.make_jsonrpc_request(
+                "/mail/store",
+                {
+                    "fetch_params": [
+                        [
+                            "/discuss/channel/meeting_to_group_chat",
+                            {"channel_id": meeting.id},
+                        ],
+                    ],
+                },
+            )
+        self.assertFalse(meeting.default_display_mode)
+        self.assertIn(
+            'data-oe-type="meeting_to_group_chat"',
+            meeting.message_ids[0].body,
+        )
 
     @users("employee")
     def test_chat_is_kept_when_its_correspondent_is_deleted(self):
@@ -1538,12 +1593,24 @@ class TestChannelInternals(MailCommon, HttpCase):
             return search_fetch(records, *args, **kwargs)
 
         self.patch(Channel, "search_fetch", search_fetch_missing_the_chat)
+        with self.assertRaises(ConcurrencyError), self.env.cr.savepoint():
+            self.env["discuss.channel"]._get_or_create_chat(self.test_partner.ids)
+        # the request is retried: the chat is now found and joined
         same_chat = self.env["discuss.channel"]._get_or_create_chat(self.test_partner.ids)
         self.assertEqual(same_chat, chat)
         self.assertEqual(
             same_chat.channel_member_ids.partner_id,
             self.partner_employee | self.test_partner,
         )
+
+    @users("employee")
+    def test_join_archived_chat(self):
+        chat = self.env["discuss.channel"]._get_or_create_chat(self.test_partner.ids)
+        chat.sudo().action_archive()
+        self.assertFalse(chat.active)
+        chat_bis = self.env["discuss.channel"]._get_or_create_chat(self.test_partner.ids)
+        self.assertTrue(chat_bis.active)
+        self.assertEqual(chat_bis, chat)
 
     @mute_logger("odoo.sql_db")
     def test_chat_cannot_be_duplicated_with_same_partners(self):
@@ -1559,3 +1626,19 @@ class TestChannelInternals(MailCommon, HttpCase):
                     ],
                 }
             )
+
+    def test_mute_forever_does_not_schedule_unmute(self):
+        self.authenticate("employee", "employee")
+        cron = self.env.ref("mail.ir_cron_discuss_channel_member_unmute")
+        trigger_domain = [("cron_id", "=", cron.id)]
+        self.env["ir.cron.trigger"].search(trigger_domain).unlink()
+        self.make_jsonrpc_request(
+            "/discuss/settings/mute",
+            {"channel_id": self.test_channel.id, "minutes": -1},
+        )
+        self.assertFalse(self.env["ir.cron.trigger"].search(trigger_domain))
+        self.make_jsonrpc_request(
+            "/discuss/settings/mute",
+            {"channel_id": self.test_channel.id, "minutes": 60},
+        )
+        self.assertEqual(len(self.env["ir.cron.trigger"].search(trigger_domain)), 1)

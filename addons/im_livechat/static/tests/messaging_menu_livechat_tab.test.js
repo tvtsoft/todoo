@@ -11,7 +11,7 @@ import {
     MENU_ACTIVE_IDS,
 } from "@mail/../tests/mail_test_helpers";
 
-import { describe, expect, test } from "@odoo/hoot";
+import { describe, expect, test, waitFor } from "@odoo/hoot";
 
 import { Command, mockService, serverState } from "@web/../tests/web_test_helpers";
 
@@ -34,6 +34,20 @@ test("live chat tab displays kanban action when empty", async () => {
     );
     await click(".o-mail-MessagingMenuEmpty button:text(Connect)");
     await expect.waitForSteps(["im_livechat.im_livechat_channel_action"]);
+});
+
+test("live chat tab does not invite to connect when already in a live chat channel", async () => {
+    const pyEnv = await startServer();
+    pyEnv["res.users"].write([serverState.userId], {
+        group_ids: pyEnv["res.groups"]
+            .search_read([["id", "=", serverState.groupLivechatId]])
+            .map(({ id }) => id),
+    });
+    pyEnv["im_livechat.channel"].create({ name: "Support", user_ids: [serverState.userId] });
+    await start();
+    await openMessagingMenu(MENU_ACTIVE_IDS.LIVECHAT);
+    await contains(".o-mail-MessagingMenuEmpty .fw-bold:text('No Livechat Session!')");
+    await contains(".o-mail-MessagingMenuEmpty button:text(Connect)", { count: 0 });
 });
 
 test("live chat tab display live chat channels", async () => {
@@ -148,9 +162,23 @@ test("live chat tab has an unread filter", async () => {
     await contains("button.o-active:text('Unread')");
     await contains(".o-mail-NotificationItem", { count: 1 });
     await contains(".o-mail-NotificationItem:has(:text('Visitor #1'))");
-    await click("button:text('All')");
+    await click(".o-mail-MessagingMenu-filter:text('All')");
     await contains("button.o-active:text('All')");
     await contains(".o-mail-NotificationItem", { count: 2 });
     await contains(".o-mail-NotificationItem:has(:text('Visitor #1'))");
     await contains(".o-mail-NotificationItem:has(:text('Visitor #2'))");
+});
+
+test("light user's messaging menu only has the discuss tabs", async () => {
+    serverState.isRegularUser = false;
+    await start();
+    await openMessagingMenu();
+    await waitFor(".o-mail-MessagingMenu-tab:count(4)");
+    await waitFor(".o-mail-MessagingMenu-tab[data-id='all']");
+    await waitFor(".o-mail-MessagingMenu-tab[data-id='chat']");
+    await waitFor(".o-mail-MessagingMenu-tab[data-id='channel']");
+    await waitFor(".o-mail-MessagingMenu-tab[data-id='meeting']");
+    await click(".o-mail-MessagingMenu-allTabTypeFilter");
+    await waitFor(".o-mail-MessagingMenu-allTabType:text(Channels)");
+    await waitFor(".o-mail-MessagingMenu-allTabType:count(3)");
 });

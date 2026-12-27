@@ -2,9 +2,10 @@
 
 import gc
 import json
+import time
 from collections import defaultdict
 from queue import Full
-from threading import Event
+from threading import BoundedSemaphore, Event, Lock
 from unittest.mock import MagicMock, patch
 from weakref import WeakSet
 
@@ -24,6 +25,8 @@ from odoo.addons.bus.models.ir_websocket import IrWebsocket
 from odoo.addons.bus.tests.common import WebsocketCase
 from odoo.addons.bus.websocket import (
     CloseCode,
+    Opcode,
+    PING_PONG_MESSAGE,
     PollablePriorityQueue,
     Websocket,
     WebsocketConnectionHandler,
@@ -242,6 +245,49 @@ class TestWebsocketCaryall(WebsocketCase):
                 self.trigger_notification_dispatching()
                 self.wait_remaining_websocket_connections()
         self.assertTrue(mock.called)
+
+    def test_queue_close_without_mutex(self):
+        # gevent's queue, which replaces `queue.PriorityQueue` once patched, has no mutex.
+        queue = PollablePriorityQueue()
+        del queue.mutex
+        queue.close()
+        self.assertEqual(queue._putsocket.fileno(), -1)
+        self.assertEqual(queue._getsocket.fileno(), -1)
+
+    def test_on_websocket_closed_concurrency_is_bounded(self):
+        running = 0
+        peak = 0
+        lock = Lock()
+
+        def slow_on_closed(*args, **kwargs):
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            time.sleep(0.2)
+            with lock:
+                running -= 1
+
+        new_env_mock = MagicMock()
+        new_env_mock.return_value.__getitem__.return_value._on_websocket_closed = slow_on_closed
+        with (
+            patch('odoo.addons.bus.websocket._close_semaphore', BoundedSemaphore(2)),
+            patch('odoo.addons.bus.websocket.acquire_cursor', MagicMock()),
+            patch('odoo.addons.bus.websocket.new_env', new_env_mock),
+        ):
+            websockets = [self.websocket_connect() for _ in range(6)]
+            for ws in websockets:
+                ws.close(CloseCode.CLEAN)
+            self.wait_remaining_websocket_connections()
+        self.assertGreater(peak, 1, "closes should overlap")
+        self.assertLessEqual(peak, 2)
+
+    def test_connection_check_is_answered(self):
+        websocket = self.websocket_connect()
+        websocket.send_binary(PING_PONG_MESSAGE)
+        opcode, frame = websocket.recv_data_frame()
+        self.assertEqual(opcode, Opcode.BINARY)
+        self.assertEqual(frame.data, PING_PONG_MESSAGE)
 
     def test_disconnect_when_version_outdated(self):
         # Outdated version, connection should be closed immediately
